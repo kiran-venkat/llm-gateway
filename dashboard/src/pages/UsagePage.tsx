@@ -297,42 +297,42 @@ export default function UsagePage() {
            */
           <ResponsiveContainer width="100%" height={300}>
             <LineChart data={data} margin={{ top: 4, right: 16, bottom: 0, left: 0 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+              <CartesianGrid strokeDasharray="3 3" stroke="#e6e6e6" />
               <XAxis
                 dataKey="date"
                 tickFormatter={formatChartDate}
-                tick={{ fill: '#64748b', fontSize: 11 }}
-                axisLine={{ stroke: '#1e293b' }}
+                tick={{ fill: '#5c5c5c', fontSize: 11 }}
+                axisLine={{ stroke: '#e6e6e6' }}
                 tickLine={false}
               />
               <YAxis
                 width={50}
-                tick={{ fill: '#64748b', fontSize: 11 }}
+                tick={{ fill: '#5c5c5c', fontSize: 11 }}
                 axisLine={false}
                 tickLine={false}
                 tickFormatter={(v: number) => v.toLocaleString()}
               />
               <Tooltip content={<RequestsTooltip />} />
               <Legend
-                wrapperStyle={{ fontSize: 12, color: '#94a3b8', paddingTop: 12 }}
+                wrapperStyle={{ fontSize: 12, color: '#5c5c5c', paddingTop: 12 }}
               />
               <Line
                 type="monotone"
                 dataKey="requests"
                 name="Total requests"
-                stroke="#3b82f6"
+                stroke="#006bff"
                 strokeWidth={2}
                 dot={false}
-                activeDot={{ r: 4, fill: '#3b82f6' }}
+                activeDot={{ r: 4, fill: '#006bff' }}
               />
               <Line
                 type="monotone"
                 dataKey="cache_hits"
                 name="Cache hits"
-                stroke="#22c55e"
+                stroke="#171717"
                 strokeWidth={2}
                 dot={false}
-                activeDot={{ r: 4, fill: '#22c55e' }}
+                activeDot={{ r: 4, fill: '#171717' }}
               />
             </LineChart>
           </ResponsiveContainer>
@@ -353,21 +353,21 @@ export default function UsagePage() {
               <defs>
                 {/* Orange fill at 20% opacity below the line */}
                 <linearGradient id="costGradient" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="5%" stopColor="#f97316" stopOpacity={0.2} />
-                  <stop offset="95%" stopColor="#f97316" stopOpacity={0} />
+                  <stop offset="5%" stopColor="#006bff" stopOpacity={0.2} />
+                  <stop offset="95%" stopColor="#006bff" stopOpacity={0} />
                 </linearGradient>
               </defs>
-              <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+              <CartesianGrid strokeDasharray="3 3" stroke="#e6e6e6" />
               <XAxis
                 dataKey="date"
                 tickFormatter={formatChartDate}
-                tick={{ fill: '#64748b', fontSize: 11 }}
-                axisLine={{ stroke: '#1e293b' }}
+                tick={{ fill: '#5c5c5c', fontSize: 11 }}
+                axisLine={{ stroke: '#e6e6e6' }}
                 tickLine={false}
               />
               <YAxis
                 width={70}
-                tick={{ fill: '#64748b', fontSize: 11 }}
+                tick={{ fill: '#5c5c5c', fontSize: 11 }}
                 axisLine={false}
                 tickLine={false}
                 tickFormatter={(v: number) => formatCost(v)}
@@ -377,11 +377,11 @@ export default function UsagePage() {
                 type="monotone"
                 dataKey="cost_usd"
                 name="Cost"
-                stroke="#f97316"
+                stroke="#006bff"
                 strokeWidth={2}
                 fill="url(#costGradient)"
                 dot={false}
-                activeDot={{ r: 4, fill: '#f97316' }}
+                activeDot={{ r: 4, fill: '#006bff' }}
               />
             </AreaChart>
           </ResponsiveContainer>

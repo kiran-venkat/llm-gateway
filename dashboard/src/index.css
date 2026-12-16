@@ -2,27 +2,19 @@
 @tailwind components;
 @tailwind utilities;
 
+@font-face { font-family: Geist; src: url(/geist.woff2) format("woff2"); font-weight: 100 900; font-display: swap; }
+
 @layer base {
   :root {
-    --background: 0 0% 100%;
-    --foreground: 222.2 84% 4.9%;
-    --card: 0 0% 100%;
-    --card-foreground: 222.2 84% 4.9%;
-    --popover: 0 0% 100%;
-    --popover-foreground: 222.2 84% 4.9%;
-    --primary: 222.2 47.4% 11.2%;
-    --primary-foreground: 210 40% 98%;
-    --secondary: 210 40% 96.1%;
-    --secondary-foreground: 222.2 47.4% 11.2%;
-    --muted: 210 40% 96.1%;
-    --muted-foreground: 215.4 16.3% 46.9%;
-    --accent: 210 40% 96.1%;
-    --accent-foreground: 222.2 47.4% 11.2%;
-    --destructive: 0 84.2% 60.2%;
-    --destructive-foreground: 210 40% 98%;
-    --border: 214.3 31.8% 91.4%;
-    --input: 214.3 31.8% 91.4%;
-    --ring: 222.2 84% 4.9%;
+    --background: 0 0% 98%; --foreground: 0 0% 9%;
+    --card: 0 0% 100%; --card-foreground: 0 0% 9%;
+    --popover: 0 0% 100%; --popover-foreground: 0 0% 9%;
+    --primary: 0 0% 9%; --primary-foreground: 0 0% 100%;
+    --secondary: 0 0% 95%; --secondary-foreground: 0 0% 9%;
+    --muted: 0 0% 95%; --muted-foreground: 0 0% 36%;
+    --accent: 0 0% 95%; --accent-foreground: 0 0% 9%;
+    --destructive: 358 66% 48%; --destructive-foreground: 0 0% 100%;
+    --border: 0 0% 90%; --input: 0 0% 90%; --ring: 215 100% 50%;
     --radius: 0.5rem;
   }
 
@@ -71,3 +63,7 @@
 .animate-cursor {
   animation: cursor-blink 0.7s step-end infinite;
 }
+
+/* Shared look with the voice agent app */
+main > .min-h-screen[class] { min-height: 0; max-width: 1160px; margin-inline: auto; padding: 36px 20px 48px; }
+main h1[class] { font-size: 32px; line-height: 1.1; font-weight: 600; letter-spacing: -0.04em; }
