@@ -29,13 +29,13 @@ const DATE_RANGES = [7, 30, 90] as const
 type DateRange = (typeof DATE_RANGES)[number]
 
 const PROVIDER_COLORS: Record<string, string> = {
-  openai: '#22c55e',
-  anthropic: '#f87171',
-  gemini: '#60a5fa',
+  openai: '#107d32',
+  anthropic: '#171717',
+  gemini: '#006bff',
 }
 
 function providerColor(name: string): string {
-  return PROVIDER_COLORS[name.toLowerCase()] ?? '#94a3b8'
+  return PROVIDER_COLORS[name.toLowerCase()] ?? '#5c5c5c'
 }
 
 // ─── Shared primitives ────────────────────────────────────────────────────────
@@ -161,7 +161,7 @@ function PieCenterLabel({
       <text x={cx} y={cy - 8} textAnchor="middle" fill="#f97316" fontSize={14} fontWeight={600}>
         {formatCost(totalCost)}
       </text>
-      <text x={cx} y={cy + 10} textAnchor="middle" fill="#64748b" fontSize={11}>
+      <text x={cx} y={cy + 10} textAnchor="middle" fill="#5c5c5c" fontSize={11}>
         total
       </text>
     </>
@@ -301,11 +301,11 @@ export default function CostPage() {
                 data={[...byProvider].sort((a, b) => b.cost_usd - a.cost_usd)}
                 margin={{ top: 4, right: 24, bottom: 4, left: 16 }}
               >
-                <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" horizontal={false} />
+                <CartesianGrid strokeDasharray="3 3" stroke="#e6e6e6" horizontal={false} />
                 <XAxis
                   type="number"
                   dataKey="cost_usd"
-                  tick={{ fill: '#64748b', fontSize: 11 }}
+                  tick={{ fill: '#5c5c5c', fontSize: 11 }}
                   axisLine={false}
                   tickLine={false}
                   tickFormatter={(v: number) => formatCost(v)}
@@ -313,12 +313,12 @@ export default function CostPage() {
                 <YAxis
                   type="category"
                   dataKey="provider"
-                  tick={{ fill: '#94a3b8', fontSize: 12 }}
+                  tick={{ fill: '#5c5c5c', fontSize: 12 }}
                   axisLine={false}
                   tickLine={false}
                   width={80}
                 />
-                <Tooltip content={<BarTooltip />} cursor={{ fill: '#1e293b' }} />
+                <Tooltip content={<BarTooltip />} cursor={{ fill: '#e6e6e6' }} />
                 <Bar dataKey="cost_usd" name="Cost" radius={[0, 4, 4, 0]}>
                   {byProvider.map((entry) => (
                     <Cell
