@@ -76,7 +76,7 @@ function ApiKeyModal({ onSave }: { onSave: (key: string) => void }) {
   )
 }
 
-function Sidebar({
+function TopBar({
   active,
   onNavigate,
   onLogout,
@@ -86,37 +86,40 @@ function Sidebar({
   onLogout: () => void
 }) {
   return (
-    <aside className="w-56 shrink-0 flex flex-col border-r bg-card h-screen sticky top-0">
-      <div className="px-4 py-5 border-b">
-        <span className="font-bold text-base tracking-tight">LLM Gateway</span>
-      </div>
-      <nav className="flex-1 px-2 py-3 space-y-0.5">
-        {NAV.map(({ id, label, Icon }) => (
-          <button
-            key={id}
-            onClick={() => onNavigate(id)}
-            className={cn(
-              'flex items-center gap-2.5 w-full px-3 py-2 rounded-md text-sm font-medium transition-colors',
-              active === id
-                ? 'bg-primary text-primary-foreground'
-                : 'text-muted-foreground hover:bg-accent hover:text-accent-foreground',
-            )}
-          >
-            <Icon size={16} />
-            {label}
+    <header className="shrink-0 border-b bg-card">
+      <div className="max-w-[1160px] mx-auto px-5">
+        <div className="flex items-center justify-between h-[54px]">
+          <span className="flex items-center gap-2.5 font-semibold text-[15px]">
+            <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+              <path d="M3 6h5l8 12h5M3 18h5l2.5-3.7M13.5 9.7L16 6h5" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+            LLM Gateway
+          </span>
+          <button onClick={onLogout} className="flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground transition-colors">
+            <LogOut size={15} />
+            Sign out
           </button>
-        ))}
-      </nav>
-      <div className="px-2 py-3 border-t">
-        <button
-          onClick={onLogout}
-          className="flex items-center gap-2.5 w-full px-3 py-2 rounded-md text-sm font-medium text-muted-foreground hover:bg-accent hover:text-accent-foreground transition-colors"
-        >
-          <LogOut size={16} />
-          Sign out
-        </button>
+        </div>
+        <nav className="flex gap-1 overflow-x-auto">
+          {NAV.map(({ id, label, Icon }) => (
+            <button
+              key={id}
+              onClick={() => onNavigate(id)}
+              aria-current={active === id ? 'page' : undefined}
+              className={cn(
+                'flex items-center gap-2 h-11 px-3 text-[15px] border-b-2 shrink-0 transition-colors',
+                active === id
+                  ? 'border-foreground text-foreground'
+                  : 'border-transparent text-muted-foreground hover:text-foreground',
+              )}
+            >
+              <Icon size={15} />
+              {label}
+            </button>
+          ))}
+        </nav>
       </div>
-    </aside>
+    </header>
   )
 }
 
@@ -158,9 +161,9 @@ export default function App() {
   const PageComponent = PAGE_COMPONENTS[activePage]
 
   return (
-    <div className="flex min-h-screen">
-      <Sidebar active={activePage} onNavigate={setActivePage} onLogout={handleLogout} />
-      <main className="flex-1 overflow-auto">
+    <div className="flex flex-col h-screen">
+      <TopBar active={activePage} onNavigate={setActivePage} onLogout={handleLogout} />
+      <main className="flex-1 min-h-0 overflow-auto">
         <PageComponent />
       </main>
     </div>
