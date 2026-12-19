@@ -203,15 +203,20 @@ describe('POST /v1/chat/completions with the mock provider', () => {
     expect(events[4]).toBe('[DONE]');
   });
 
-  it('[[mock:fail_before]] stream: no content, {"error":true}, [DONE]', async () => {
-    const { status, events } = await postStream({
+  it('[[mock:fail_before]] stream → real 503 JSON error, no SSE', async () => {
+    const res = await post({
       model: 'mock-small',
       messages: [{ role: 'user', content: prompt('[[mock:fail_before]]') }],
+      stream: true,
     });
-    // Headers are flushed before the first chunk is pulled, so the status
-    // stays 200 and the failure is signalled in-band (existing SSE contract).
-    expect(status).toBe(200);
-    expect(events).toEqual([{ error: true }, '[DONE]']);
+    // StreamService defers flushHeaders() until the first chunk, so a failure
+    // before any output still gets a real HTTP status.
+    expect(res.status).toBe(503);
+    expect(String(res.headers['content-type'])).toMatch(/application\/json/);
+    expect(res.body).toMatchObject({
+      code: 'provider_unavailable',
+      request_id: res.headers['x-request-id'],
+    });
   });
 
   it('[[mock:slow=MS]] stream waits between chunks', async () => {
