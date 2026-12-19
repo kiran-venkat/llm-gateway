@@ -92,11 +92,12 @@ describe('POST /v1/chat/completions with the mock provider', () => {
       max_tokens: 4,
     });
     expect(res.status).toBe(200);
-    const requestId = res.headers['x-request-id'] as string;
+    // requests.id is the server-generated usage event id (billing slice 3).
+    const usageEventId = res.headers['x-usage-event-id'] as string;
 
     await waitFor(async () => (await t.prisma.request.count()) === 1);
     const row = await t.prisma.request.findUniqueOrThrow({
-      where: { id: requestId },
+      where: { id: usageEventId },
     });
     expect(row).toMatchObject({
       tenantId: tenant.tenantId,

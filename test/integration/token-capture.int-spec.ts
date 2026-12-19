@@ -54,7 +54,18 @@ describe('Token capture and failure metering (slice 2a)', () => {
     const res = await post({ ...body, stream: true }, requestId)
       .buffer(true)
       .parse(bufferText);
-    return { res, requestId, events: parseSse(res.body as string) };
+    return {
+      res,
+      requestId: usageEventIdOf(res),
+      events: parseSse(res.body as string),
+    };
+  }
+
+  /** requests.id is the server-generated X-Usage-Event-Id (slice 3). */
+  function usageEventIdOf(res: { headers: Record<string, unknown> }): string {
+    const id = res.headers['x-usage-event-id'];
+    if (typeof id !== 'string') throw new Error('no X-Usage-Event-Id');
+    return id;
   }
 
   async function rowFor(requestId: string) {
@@ -162,7 +173,7 @@ describe('Token capture and failure metering (slice 2a)', () => {
       request_id: requestId,
     });
 
-    const row = await rowFor(requestId);
+    const row = await rowFor(usageEventIdOf(res));
     expect(row).toMatchObject({
       status: 'error',
       stream: true,
@@ -186,7 +197,7 @@ describe('Token capture and failure metering (slice 2a)', () => {
     expect(res.status).toBe(503);
     expect(res.body.request_id).toBe(requestId);
 
-    const row = await rowFor(requestId);
+    const row = await rowFor(usageEventIdOf(res));
     expect(row).toMatchObject({
       status: 'error',
       stream: false,
@@ -213,7 +224,7 @@ describe('Token capture and failure metering (slice 2a)', () => {
     );
     expect(res.status).toBe(200);
 
-    const row = await rowFor(requestId);
+    const row = await rowFor(usageEventIdOf(res));
     expect(row).toMatchObject({ status: 'success', completionTokens: 2 });
     expect(await t.prisma.request.count()).toBe(1);
   });
@@ -236,6 +247,7 @@ describe('Token capture and failure metering (slice 2a)', () => {
     });
 
     // Read until 2 content chunks have arrived, then drop the connection.
+    let usageEventId = '';
     const status = await new Promise<number>((resolve, reject) => {
       const req = http.request(
         {
@@ -251,6 +263,7 @@ describe('Token capture and failure metering (slice 2a)', () => {
           },
         },
         (res) => {
+          usageEventId = String(res.headers['x-usage-event-id']);
           let text = '';
           res.setEncoding('utf8');
           res.on('data', (chunk: string) => {
@@ -270,7 +283,7 @@ describe('Token capture and failure metering (slice 2a)', () => {
     });
     expect(status).toBe(200);
 
-    const row = await rowFor(requestId);
+    const row = await rowFor(usageEventId);
     expect(row.status).toBe('client_disconnected');
     expect(row.stream).toBe(true);
     expect(row.completionTokens).toBeGreaterThan(0);
@@ -292,7 +305,7 @@ describe('Token capture and failure metering (slice 2a)', () => {
   it('replaying the same UsageJob 3× leaves one request, one span and unchanged usage_daily', async () => {
     const usageJob = t.app.get(UsageJob);
     const data: UsageJobData = {
-      requestId: randomUUID(),
+      usageEventId: randomUUID(),
       tenantId: tenant.tenantId,
       apiKeyId: tenant.apiKeyId,
       provider: 'mock',
@@ -333,11 +346,11 @@ describe('Token capture and failure metering (slice 2a)', () => {
     await usageJob.process(job);
 
     expect(
-      await t.prisma.request.count({ where: { id: data.requestId } }),
+      await t.prisma.request.count({ where: { id: data.usageEventId } }),
     ).toBe(1);
     expect(
       await t.prisma.requestSpan.count({
-        where: { requestId: data.requestId },
+        where: { requestId: data.usageEventId },
       }),
     ).toBe(1);
     expect(await daily()).toEqual(afterFirst);
@@ -355,7 +368,7 @@ describe('Token capture and failure metering (slice 2a)', () => {
     const usageJob = t.app.get(UsageJob);
     await usageJob.process({
       data: {
-        requestId: randomUUID(),
+        usageEventId: randomUUID(),
         tenantId: tenant.tenantId,
         apiKeyId: tenant.apiKeyId,
         provider: 'mock',
