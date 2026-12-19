@@ -78,10 +78,14 @@ export class UsageJob {
 
     // Step 1: Calculate cost (analytics COGS) if not already set.
     // GatewayService pre-calculates cost on the non-streaming success path;
-    // streams and failed calls send costUsd=0. Any non-cached call that used
-    // tokens has a provider cost, including midway errors and disconnects.
+    // streams and failed calls send costUsd=0. A call that failed before any
+    // output ('error') keeps its token counts but costs 0: providers do not
+    // bill a request that never generated. Midway errors and disconnects did
+    // generate tokens, so any other non-cached call with tokens is costed.
     const tokens = data.promptTokens + data.completionTokens;
-    if (
+    if (data.status === 'error') {
+      data.costUsd = 0;
+    } else if (
       data.costUsd === 0 &&
       !data.cacheHit &&
       data.status !== 'cached' &&

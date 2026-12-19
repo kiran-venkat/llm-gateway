@@ -151,7 +151,40 @@ describe('UsageJob', () => {
     );
   });
 
-  it.each(['error', 'error_midstream', 'client_disconnected'] as const)(
+  it('records costUsd 0 for a pre-output error but keeps its tokens', async () => {
+    const data = makeJobData({
+      costUsd: 0,
+      status: 'error',
+      stream: true,
+      promptTokens: 12,
+      completionTokens: 0,
+    });
+
+    await job.process(makeJob(data));
+
+    expect(costCalculator.calculateCost).not.toHaveBeenCalled();
+    expect(usageRepo.recordRequest).toHaveBeenCalledWith(
+      expect.objectContaining({
+        status: 'error',
+        costUsd: 0,
+        promptTokens: 12,
+        completionTokens: 0,
+      }),
+    );
+  });
+
+  it('forces costUsd to 0 for a pre-output error even if a cost was passed', async () => {
+    const data = makeJobData({ costUsd: 0.004, status: 'error' });
+
+    await job.process(makeJob(data));
+
+    expect(usageRepo.recordRequest).toHaveBeenCalledWith(
+      expect.objectContaining({ status: 'error', costUsd: 0 }),
+    );
+    expect(budgetChecker.checkBudget).toHaveBeenCalledWith(data.tenantId, 0);
+  });
+
+  it.each(['error_midstream', 'client_disconnected'] as const)(
     'calculates cost for status %s when tokens were used',
     async (status) => {
       const data = makeJobData({ costUsd: 0, status, stream: true });

@@ -170,6 +170,8 @@ describe('Token capture and failure metering (slice 2a)', () => {
       completionTokens: 0,
       errorCode: 'provider_unavailable',
     });
+    // Pre-output failures keep their tokens but cost 0 (not billed upstream).
+    expect(Number(row.costUsd)).toBe(0);
     expect(await t.prisma.request.count()).toBe(1);
   });
 
@@ -192,6 +194,8 @@ describe('Token capture and failure metering (slice 2a)', () => {
       completionTokens: 0,
       errorCode: 'provider_unavailable',
     });
+    // Pre-output failures keep their tokens but cost 0 (not billed upstream).
+    expect(Number(row.costUsd)).toBe(0);
     expect(await t.prisma.request.count()).toBe(1);
   });
 
