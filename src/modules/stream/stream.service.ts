@@ -3,6 +3,7 @@ import { Response } from 'express';
 import {
   StreamChunk,
   StreamChunkUsage,
+  StreamChunkUsageUpdate,
 } from '../../common/dto/stream-chunk.dto';
 
 export type StreamOutcomeKind =
@@ -20,9 +21,11 @@ export type UsageSource = 'provider' | 'estimated';
 export interface StreamOutcome {
   outcome: StreamOutcomeKind;
   /**
-   * Always set. Provider-reported when a chunk carried `usage`; otherwise
-   * estimated (prompt = caller's estimate, completion = ceil(chars / 4) of
-   * the content actually delivered).
+   * Always set. `provider` only when the done chunk carried `usage` (fields
+   * merged across chunks; a field never reported falls back to the
+   * estimate). Otherwise `estimated`: prompt = last reported promptTokens
+   * if > 0, else the caller's estimate; completion = max(last reported
+   * completionTokens, ceil(chars / 4) of the content delivered).
    */
   usage: StreamChunkUsage;
   usageSource: UsageSource;
@@ -60,6 +63,33 @@ export function estimateCompletionTokens(content: string): number {
   return Math.ceil(content.length / 4);
 }
 
+/**
+ * Final token counts for a stream. See StreamOutcome.usage for the rules.
+ */
+export function mergeUsage(
+  reported: StreamChunkUsageUpdate,
+  finalUsageSeen: boolean,
+  estimatedPromptTokens: number,
+  estimatedCompletionTokens: number,
+): StreamChunkUsage {
+  if (finalUsageSeen) {
+    return {
+      promptTokens: reported.promptTokens ?? estimatedPromptTokens,
+      completionTokens: reported.completionTokens ?? estimatedCompletionTokens,
+    };
+  }
+  return {
+    promptTokens:
+      reported.promptTokens !== undefined && reported.promptTokens > 0
+        ? reported.promptTokens
+        : estimatedPromptTokens,
+    completionTokens: Math.max(
+      reported.completionTokens ?? 0,
+      estimatedCompletionTokens,
+    ),
+  };
+}
+
 type NextResult =
   | { kind: 'chunk'; result: IteratorResult<StreamChunk> }
   | { kind: 'aborted' };
@@ -91,7 +121,9 @@ export class StreamService {
     let chunkCount = 0;
     let headersFlushed = false;
     let disconnected = false;
-    let providerUsage: StreamChunkUsage | undefined;
+    // Last provider-reported value of each field (cumulative, overwritten).
+    const reported: StreamChunkUsageUpdate = {};
+    let finalUsageSeen = false;
     let streamError: unknown;
     let erroredMidstream = false;
     const contentParts: string[] = [];
@@ -141,13 +173,17 @@ export class StreamService {
       error?: unknown,
     ): StreamOutcome => {
       const content = contentParts.join('');
-      const usageSource: UsageSource = providerUsage ? 'provider' : 'estimated';
+      const usageSource: UsageSource = finalUsageSeen
+        ? 'provider'
+        : 'estimated';
       return {
         outcome,
-        usage: providerUsage ?? {
-          promptTokens: estimatedPromptTokens,
-          completionTokens: estimateCompletionTokens(content),
-        },
+        usage: mergeUsage(
+          reported,
+          finalUsageSeen,
+          estimatedPromptTokens,
+          estimateCompletionTokens(content),
+        ),
         usageSource,
         content,
         chunkCount,
@@ -164,8 +200,20 @@ export class StreamService {
         const { result } = step;
         if (result.done) break;
         const chunk = result.value;
-        if (chunk.usage) providerUsage = chunk.usage;
+        if (chunk.usage) {
+          if (chunk.usage.promptTokens !== undefined) {
+            reported.promptTokens = chunk.usage.promptTokens;
+          }
+          if (chunk.usage.completionTokens !== undefined) {
+            reported.completionTokens = chunk.usage.completionTokens;
+          }
+          if (chunk.done) finalUsageSeen = true;
+        }
         if (chunk.done) break;
+        // Usage-only chunk: nothing to send. It must not flush headers, or a
+        // provider failing right after reporting prompt tokens could no
+        // longer get a real HTTP error status.
+        if (chunk.content === '') continue;
 
         if (firstChunkMs === null) {
           firstChunkMs = Date.now() - startMs;
