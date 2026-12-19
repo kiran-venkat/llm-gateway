@@ -13,7 +13,12 @@ import { PrismaService } from '../../../src/prisma/prisma.service';
 import { waitFor } from './wait';
 
 /** Bull queues registered by the app; drained before each DB reset. */
-const QUEUE_NAMES = ['usage', 'cache', 'daily-close'] as const;
+const QUEUE_NAMES = [
+  'usage',
+  'cache',
+  'daily-close',
+  'billing-settle',
+] as const;
 
 export interface TestApp {
   app: INestApplication;
