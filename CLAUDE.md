@@ -601,6 +601,27 @@ it. See the StreamChunk doc comment. Pre-output `error` rows get costUsd 0 in
 UsageJob. Do not move mapError() back out of the stream path, and do not let
 usage-only chunks flush headers.
 
+### usage_events is the billing source of truth; ids are server-generated
+
+Date: Billing slice 3
+Reason: `requests.id` used to be the client's `X-Request-Id`, so a non-UUID
+value broke metering and a reused one silently dropped it (a free call).
+RequestIdMiddleware now also generates `req.usageEventId` (UUID v4) and
+returns it as `X-Usage-Event-Id`. It is the primary key of both the
+`requests` row and the `usage_events` row and the billing idempotency key.
+The client's `X-Request-Id` is still honoured and echoed, and stored in
+`requests."clientRequestId"` / `usage_events.client_request_id`, but trusted
+for nothing. `usage_events` (snake_case, append-only via trigger, text +
+CHECK instead of enums) is written by `UsageRecorder` with
+`INSERT … ON CONFLICT (id) DO NOTHING`; same id + different payload hash →
+`usage_ingest_conflicts`, first write wins. The insert runs after the
+response has finished (`res` 'finish'/'close'), never before; a DB error
+goes to the Bull `billing-settle` queue (jobId = event id). Metered: every
+request that reaches GatewayService, plus cache hits. Not metered: requests
+rejected by guards or validation. The `UsageJob` → `requests`/`usage_daily`
+flow is analytics only. Do not key billing on the client id, and do not
+UPDATE or DELETE usage_events (tests clean up with TRUNCATE).
+
 ## Current Phase
 
 V1 COMPLETE (T01–T56). V2 IN PROGRESS.
