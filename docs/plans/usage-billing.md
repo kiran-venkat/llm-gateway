@@ -1,0 +1,530 @@
+# Plan: AI usage billing engine
+
+Status: **slice 1 done (local branch `feat/billing-s1-mock-harness`), slice 2 not started**
+Owner: Kiran. Plan/review chat: Claude (planning). Build chats: one per slice.
+Last updated: 2026-12-19
+
+> Build chats: read this whole file before you touch code. The section for
+> your slice is the contract. If you must deviate, do it, and list the
+> deviation in your final summary. Never edit the "Decisions" section;
+> propose changes in your summary instead.
+
+---
+
+## 0. Hard constraints
+
+- **No money spent.** No paid LLM API calls (tests and demos use the `mock`
+  provider), no new cloud resources, Stripe **test mode only**. The existing
+  AWS deployment is not touched by this work.
+- Local infra: Homebrew Postgres 16 (`localhost:5432`) and Redis
+  (`localhost:6379`). Docker is not installed; `docker-compose.local.yml`
+  stays valid but is not required. Integration tests read
+  `TEST_DATABASE_URL` and `TEST_REDIS_URL`, so they run against either.
+- Work happens on feature branches, never `main`.
+
+---
+
+## 1. What exists today (baseline, read 2026-12-19)
+
+| Area | Today | Reuse? |
+| --- | --- | --- |
+| Request path | `RequestIdMiddleware → AuthGuard → RateLimitGuard → CacheInterceptor → GatewayController → GatewayService → adapter → StreamService` | Yes. Billing adds one step after `RateLimitGuard` and one after the response. |
+| Providers | `IProviderAdapter` + `AdapterRegistry`; adapters are `new()`-ed in `ProvidersModule.onModuleInit` | Yes. Add `MockAdapter` the same way. |
+| Cost tracking | `UsageJob` (BullMQ `usage` queue) writes `requests`, `request_spans`, upserts `usage_daily`, then the budget check | Partly. Analytics stays; billing gets its own tables. |
+| Pricing | `model_pricing` (USD per 1k tokens, `validFrom`/`validTo`), loaded once at boot into a Map; JS floats | Kept as **provider cost (COGS)** only. Customer prices move to rate cards. |
+| Budgets | `tenants.monthlyBudgetUsd`, checked **after** the call in `UsageJob`, which sets a Redis flag that `RateLimitGuard` reads | Replaced in slice 7. |
+| Errors | `GlobalExceptionFilter` spreads structured `HttpException` bodies; `402 budget_exceeded` already exists | Yes. |
+| Tests | 37 suites, 514 passing, 3 skipped. All unit tests with mocks; no test touches a real DB | Add an integration harness (slice 1). |
+| Dashboard | React + Vite + shadcn; `api-client.ts`; pages for usage, cost, request log | Yes. Add pages in slice 10. |
+
+### Defects in today's metering that billing cannot sit on
+
+1. **Streaming token counts are wrong.** `GatewayService.completeStream`
+   records `promptTokens: 0, completionTokens: chunkCount`. None of the
+   three adapters asks the provider for stream usage.
+2. **Failed calls are not metered.** The non-streamed error path enqueues
+   nothing. A stream that fails midway is recorded as `status: 'success'`.
+3. **Metering bypass via `X-Request-Id`.** `requests.id` is the client's
+   `X-Request-Id`. A non-UUID or reused value makes `createRequest` throw
+   on every retry, so the usage is lost and the call is free.
+4. **`UsageJob` is not idempotent.** If `createRequest` succeeds and a later
+   step fails, every retry dies on the PK conflict, and `usage_daily` is
+   permanently short.
+5. **Floats for money**, and pricing ignores effective dates.
+6. **Budgets are async.** Concurrent requests all pass the guard before the
+   flag is set. The scope doc already admits overspend.
+7. **Client disconnect does not abort the provider call.** Tokens keep
+   being generated and billed by the provider.
+
+---
+
+## 2. Decisions
+
+| # | Decision | Why |
+| --- | --- | --- |
+| D1 | **Unit of account: credits, stored as `BIGINT` micro-credits (µcr, 1 credit = 1,000,000 µcr).** No floats, no `DECIMAL` arithmetic in JS. APIs return credits as decimal strings (`"12.345678"`). | Integer maths is exact and fast; 1 µcr is far below any real price. |
+| D2 | **Credit conversion is a rate-card property.** The default card is seeded from `TOKENS_PER_CREDIT` (default 1000): a "1x" model costs 1 credit per 1000 tokens; other models get multipliers derived from `model_pricing` cost. `USD_PER_CREDIT` (default 0.001) is used only for postpaid invoices. | Lets you say "1 credit = N tokens" without hard-coding it in the ledger. |
+| D3 | **Ledger of record = Postgres.** Wallet spend uses a single `UPDATE … SET balance = balance - x` guarded by a `CHECK (balance >= min_balance)` constraint, in the same transaction as the journal postings. Redis is not used for money. See §4.3. | Overspend becomes a database invariant, not an application promise. |
+| D4 | **Reserve before, settle after, release on failure.** Synchronous reserve on the hot path. This deliberately breaks ADR-002 ("never block the hot path with DB writes") for this one step; recorded as ADR-006 in slice 6. | "Overspend impossible" cannot be async. |
+| D5 | **If `max_tokens` is absent, the gateway injects a default** (`billing_accounts.default_max_tokens`, default 4096, capped by the model's limit) and passes it to the provider. Reservation = upper bound of prompt tokens + `max_tokens`, priced at the current tier. (User decision, 2026-12-19.) | Makes the reservation a true upper bound. Trade-off: long answers can stop at the cap with `finish_reason=length`. |
+| D6 | **Prompt-token upper bound = UTF-8 byte length + 8 per message.** Not chars/4. | Byte-level tokenizers never emit more tokens than bytes. Over-reserves ~4x on English, which is released at settle. A real tokenizer would tighten it (out of scope). |
+| D7 | **One wallet per tenant.** Per-API-key controls are **budgets** (limits), not wallets. | Per-key wallets multiply hot rows and confuse customers. |
+| D8 | **Billing mode per tenant: `prepaid` or `postpaid`.** Same code path: postpaid is a wallet whose `min_balance = -credit_limit`. Invoices bring the balance back up. | One reservation path to prove correct, not two. |
+| D9 | **Graduated tiers only, with non-increasing prices**, measured on period-to-date tokens per (tenant, model, direction). Volume ("all units at the new tier") pricing is rejected. | Volume tiers retroactively reprice earlier calls, which a prepaid per-call ledger cannot do honestly. Non-increasing prices make "current tier price" a safe upper bound for reservations. |
+| D10 | **Every gateway request gets a server-generated `usage_event_id`** (UUID v4) as the idempotency key. The client's `X-Request-Id` is stored as `client_request_id` and trusted for nothing. | Fixes defect 3. |
+| D11 | **Settlement runs inline right after `res.end()`** (client already has its bytes), in one DB transaction: insert usage event (`ON CONFLICT DO NOTHING`) + rate + journal + resolve reservation. On failure it enqueues a BullMQ retry carrying the same event id. A sweeper is the last resort. | The durable record is Postgres, not a Redis queue. BullMQ is only the retry path. |
+| D12 | **Failure policy.** Provider error before first token → release, charge 0. Provider error midway → charge 0 by default (`charge_partial_on_provider_error=false`), tokens still recorded. Client disconnect → charge tokens generated (estimated if the provider gives no usage). Cache hit → metered, charged 0. Gateway-internal retries of the provider call → one event. | Customers aren't billed for our upstream failures; they are billed for what they asked for and then abandoned. |
+| D13 | **All ledger accounts are per tenant**, including revenue and write-off. Platform totals = `SUM` across tenants. | A single global `revenue` row would serialize every settle across all tenants. |
+| D14 | **Postings are append-only.** UPDATE/DELETE on `ledger_postings` and `journal_entries` is blocked by trigger. Corrections are new reversing or adjusting entries. | Auditability; reconciliation can trust history. |
+| D15 | **Stripe gets hourly aggregates per tenant, not per-call meter events**, each with a deterministic `identifier` for idempotency. | Stays well under Stripe rate limits; idempotency is one key per window. |
+| D16 | **Integration tests use a real Postgres DB `llmgateway_test`** and Redis DB index 15 via `TEST_DATABASE_URL` / `TEST_REDIS_URL`. The harness refuses to run if the DB name does not end in `_test` or the Redis index is 0. (User decision, 2026-12-19.) | Concurrency claims need a real database. |
+
+---
+
+## 3. Architecture and data model
+
+### 3.1 Flow (after slice 6)
+
+```
+client
+  │
+  ▼
+RequestId → Auth → RateLimit → BillingGuard ──(402 insufficient_credits / budget_exceeded)
+                                   │  1 txn: lock wallet row, budget rows;
+                                   │  reserve R µcr; insert reservation(held)
+                                   ▼
+                        CacheInterceptor → GatewayService → adapter (AbortSignal)
+                                   │
+                         res.end() │  (client is done)
+                                   ▼
+                        UsageRecorder.settle(event)   ── on error ─► BullMQ 'billing-settle' retry (same event id)
+                                   │  1 txn: INSERT usage_event ON CONFLICT DO NOTHING
+                                   │         rate → usage_charge
+                                   │         journal: reserved → revenue + available (refund of unused)
+                                   │         budget counters: reserved → spent
+                                   │         reservation → settled
+                                   ▼
+                        UsageJob (existing analytics: requests, usage_daily) — unchanged role
+Sweeper (every minute): held reservations past expires_at → released + recon finding
+Recon job (hourly + on demand): events ↔ ledger ↔ Stripe → drift report
+Stripe sync (hourly): closed windows → meter events; webhook inbox → invoice postings
+```
+
+New module: `src/modules/billing/` with sub-folders `metering/`, `rating/`,
+`ledger/`, `wallet/`, `budgets/`, `stripe/`, `reconciliation/`. Each follows
+the repo's module pattern (service / repository / controller). Raw SQL via
+`Prisma.sql` where row locks, `ON CONFLICT` or `CHECK` behaviour matters.
+
+### 3.2 Tables
+
+All money columns are `BIGINT` µcr unless noted. All tables carry `tenant_id`
+(the repo rule), except the ones marked global.
+
+**Metering**
+
+- `usage_events`: immutable facts, one per gateway request.
+  - `id uuid PK` (server-generated, the idempotency key), `tenant_id`,
+    `api_key_id`, `client_request_id varchar(128) null`
+  - `provider`, `model`, `requested_model`, `stream bool`, `cache_hit bool`
+  - `outcome`: `success | provider_error_before_output | provider_error_midstream | client_disconnected | cache_hit`
+  - `prompt_tokens int`, `completion_tokens int`, `usage_source`: `provider | estimated | none`
+  - `occurred_at` (call start, gateway clock), `completed_at`, `received_at default now()` (DB clock)
+  - `payload_hash char(64)` (SHA-256 of the canonical payload; detects "same id, different body")
+  - `provider_cost_usd_micros bigint` (COGS from `model_pricing`, for margin)
+  - indexes: `(tenant_id, occurred_at)`, `(api_key_id, occurred_at)`
+- `usage_ingest_conflicts`: same id arrived with a different `payload_hash` (kept for recon; first write wins).
+
+**Rating**
+
+- `rate_cards`: `id`, `tenant_id null` (null = platform default; global), `name`
+- `rate_card_versions`: `id`, `rate_card_id`, `version int`, `effective_from timestamptz`, `markup_bps int`, `created_at`. Unique `(rate_card_id, effective_from)`. **Immutable once `effective_from <= now()`** (trigger). New prices only by scheduling a new version.
+- `rate_card_items`: `version_id`, `provider`, `model`, `direction (input|output)`, `tier_start_tokens bigint`, `ucr_per_1k_tokens bigint`. Unique `(version_id, provider, model, direction, tier_start_tokens)`. Validation: first tier starts at 0; prices non-increasing as tiers go up.
+- `usage_period_totals`: `(tenant_id, period_start, provider, model)` PK, `input_tokens bigint`, `output_tokens bigint`. Running totals that drive graduated tiers; updated inside settle.
+- `usage_charges`: `usage_event_id PK/FK`, `rate_card_version_id`, `input_ucr`, `output_ucr`, `markup_ucr`, `total_ucr`, `billable bool`, `journal_entry_id`.
+
+**Ledger** (double-entry)
+
+- `ledger_accounts`: `id`, `tenant_id`, `code` (`customer_available | customer_reserved | revenue_usage | grants | accounts_receivable | stripe_cash | write_off | refunds`), `normal_side (debit|credit)`, `balance bigint` (cached, in normal-side orientation), `min_balance bigint null`, `version bigint`. Unique `(tenant_id, code)`. **`CHECK (min_balance IS NULL OR balance >= min_balance)`**.
+- `journal_entries`: `id`, `tenant_id`, `kind (grant|reserve|settle|release|refund|invoice|payment|adjustment|write_off)`, `idempotency_key unique`, `reference_type`, `reference_id`, `effective_at`, `posted_at default now()`, `memo`, `reverses_entry_id null`.
+- `ledger_postings`: `id`, `entry_id`, `account_id`, `amount bigint` (signed: + debit, − credit).
+  **Constraint trigger (DEFERRABLE INITIALLY DEFERRED): `SUM(amount) = 0` per entry.** UPDATE/DELETE blocked.
+- `reservations`: `id`, `tenant_id`, `api_key_id`, `usage_event_id unique`, `amount_ucr`, `rate_card_version_id`, `prompt_token_bound`, `max_output_tokens`, `status (held|settled|released|expired)`, `expires_at`, `created_at`, `resolved_at`.
+
+Journal shapes (Dr = debit, Cr = credit; all accounts are the tenant's):
+
+| Event | Postings |
+| --- | --- |
+| Grant / top-up N | Dr `grants` N · Cr `customer_available` N |
+| Reserve R | Dr `customer_available` R · Cr `customer_reserved` R |
+| Settle A ≤ R | Dr `customer_reserved` R · Cr `revenue_usage` A · Cr `customer_available` R−A |
+| Settle A > R (overrun) | Dr `customer_reserved` R · Dr `customer_available` min(A−R, headroom) · Dr `write_off` rest · Cr `revenue_usage` A |
+| Release R | Dr `customer_reserved` R · Cr `customer_available` R |
+| Refund X of a settled call | Dr `refunds` X · Cr `customer_available` X (`reverses_entry_id` set) |
+| Invoice X (postpaid) | Dr `accounts_receivable` X · Cr `customer_available` X |
+| Payment X (Stripe webhook) | Dr `stripe_cash` X · Cr `accounts_receivable` X |
+
+**Budgets**
+
+- `budgets`: `id`, `tenant_id`, `scope (tenant|api_key)`, `api_key_id null`, `period (monthly)`, `limit_ucr`, `soft_threshold_bps default 8000`, `active`.
+- `budget_periods`: `(budget_id, period_start)` PK, `limit_ucr` (copied), `reserved_ucr`, `spent_ucr`, **`CHECK (reserved_ucr + spent_ucr <= limit_ucr)`**.
+- `budget_alerts`: PK `(budget_id, period_start, threshold_bps)`, so each alert fires exactly once.
+
+**Billing accounts and Stripe**
+
+- `billing_accounts`: `tenant_id PK`, `mode (prepaid|postpaid)`, `default_max_tokens`, `credit_limit_ucr`, `stripe_customer_id`, `stripe_subscription_id`, `charge_partial_on_provider_error bool`.
+- `stripe_meter_pushes`: `id`, `tenant_id`, `window_start`, `window_end`, `quantity`, `identifier unique`, `status (pending|sent|failed)`, `attempts`, `last_error`, `sent_at`.
+- `stripe_webhook_inbox`: `stripe_event_id PK`, `type`, `payload jsonb`, `received_at`, `processed_at`, `error`. Global.
+- `invoices`: `id`, `tenant_id`, `stripe_invoice_id unique`, `period_start`, `period_end`, `amount_ucr`, `status`, `journal_entry_id`.
+
+**Reconciliation**
+
+- `recon_runs`: `id`, `started_at`, `finished_at`, `scope`, `checks`, `findings_count`, `status`.
+- `recon_findings`: `id`, `run_id`, `check_code`, `tenant_id`, `entity_type`, `entity_id`, `expected`, `actual`, `delta_ucr`, `status (open|resolved|ignored)`, `resolution_entry_id`, `fingerprint` (unique among open findings, so reruns don't duplicate).
+
+### 3.3 Invariants (each is a test, and each is a recon check)
+
+- I1 Every journal entry sums to 0.
+- I2 For every account, `balance` = signed sum of its postings.
+- I3 `customer_available.balance >= min_balance` at every commit (DB-enforced).
+- I4 Every usage event has exactly one charge row, and each charge has exactly one settle journal.
+- I5 Every reservation ends `settled`, `released` or `expired`, never `held` past `expires_at` + sweeper interval.
+- I6 Per tenant: `revenue_usage` = Σ `usage_charges.total_ucr` where billable.
+- I7 `budget_periods.reserved_ucr` = Σ held reservations in scope; `spent_ucr` = Σ settled charges in scope.
+- I8 (postpaid) Σ pushed meter quantity per tenant per period = Σ billable charges in that period (allowing for late events in the next window).
+- I9 Replaying any set of usage events any number of times, in any order, leaves every balance unchanged after the first application.
+
+---
+
+## 4. The hard problems
+
+### 4.1 A stream that fails halfway
+
+- Adapters attach real usage to the final `StreamChunk` (`usage?: {promptTokens, completionTokens}`): OpenAI via `stream_options.include_usage`, Anthropic from `message_start` + `message_delta`, Gemini from `usageMetadata`.
+- `StreamService` tracks content and the last usage it saw, and **always** returns an outcome, even when it catches an error.
+- If no provider usage arrived (the stream died or the client left): `usage_source = estimated`; prompt = the reserved bound's real-text estimate (bytes/4), completion = bytes/4 of content actually generated. Flagged on the event, so it shows up in reports.
+- `req.on('close')` → `AbortController.abort()` → adapters pass `signal` to the SDK, which stops provider generation (fixes defect 7).
+- Policy D12 decides what is billed. Tokens are always recorded.
+
+### 4.2 Retries and duplicates
+
+- Three layers, three answers:
+  1. **Gateway retries the provider** (`callWithRetry`): still one gateway request → one event. Tokens from the attempt that produced output.
+  2. **Our own retries** (inline settle fails → BullMQ retry, job redelivery, sweeper racing settle): same `usage_event_id` → `INSERT … ON CONFLICT DO NOTHING`. Rating, journal and reservation update are in the **same transaction**, so "event exists" ⇔ "event settled". A different payload under the same id → `usage_ingest_conflicts`, first write wins.
+  3. **Client retries**: a new gateway request is a new event and is billed again (correct: two calls happened). A client `Idempotency-Key` header is out of scope.
+- `journal_entries.idempotency_key` (`settle:{event_id}`, `reserve:{event_id}`, `grant:{admin_request_id}`) is a second guard against double-posting from any code path.
+
+### 4.3 Concurrent spend from one wallet: Postgres row lock vs Redis Lua
+
+| | Postgres conditional UPDATE + CHECK | Redis Lua (check-and-decrement) |
+| --- | --- | --- |
+| Atomicity | Row lock on the wallet row; CHECK enforced at commit | Lua script runs atomically |
+| Durability | WAL, synchronous commit | AOF `everysec` can lose ~1s of writes; a failover can lose more |
+| Same transaction as ledger postings | Yes, by construction | No. Needs a second write to Postgres, so drift exists by design and must be reconciled forever |
+| Throughput on one hot wallet | Serialized per wallet; roughly 1–5k reserves/s locally (to be measured) | Much higher (~50k+/s) |
+| Failure mode | Lock contention → latency | Silent money loss or double-spend after a Redis failover |
+
+**Pick Postgres.** Throughput of one tenant's wallet is bounded by that
+tenant's LLM call rate, which is far below Postgres row-lock throughput: a
+provider call takes hundreds of milliseconds, and the lock is held for a
+few. Correctness and a single source of truth are worth more. If a single
+wallet ever becomes hot, the next step is **escrow sharding**: move blocks of
+credit from the wallet into N sub-wallets (still Postgres), not Redis.
+
+Deadlock avoidance: one transaction locks rows in a fixed order: wallet
+account → tenant budget period → key budget period → `usage_period_totals`.
+
+### 4.4 Price changes mid-period
+
+- Versions are effective-dated and **immutable once effective**; you can only schedule future versions.
+- A call is priced by the version effective at its `occurred_at` (call start). Reserve and settle use the same version id, stored on the reservation. A call that straddles a price change pays the start price.
+- Graduated tiers use period-to-date totals updated under lock inside settle. The sum of incremental charges equals the price of the period total, **regardless of settle order**, because each increment is priced at the tier boundaries crossed. Property-tested.
+- Re-rating history is out of scope. Corrections are adjustment journals.
+
+### 4.5 Clock skew and late events
+
+- `occurred_at` comes from the gateway clock, `received_at` from the DB clock. Events with `occurred_at > received_at + 5 min` are clamped to `received_at` and flagged.
+- Period assignment uses `occurred_at`. A late event lands in its true period for tiers and reporting.
+- Postpaid: a window is pushed to Stripe only once it is closed + a 1h grace period **and** has no `held` reservations with `occurred_at` in it. Events later than that go into the next window as an adjustment line (the meter identifier says so). Stripe rejects meter timestamps older than its limit (verify the exact limit in slice 8), so very late events become invoice items.
+- Single gateway instance today; with several, NTP skew is seconds and affects only which side of a price boundary a call falls on. Documented, not engineered.
+
+### 4.6 Refunds of failed calls
+
+- Automatic: D12. Pre-output failures are released (never charged). Midway provider failures are charged 0 by default, so nothing needs refunding.
+- Manual: `POST /api/v1/admin/billing/refunds {usage_event_id, amount, reason}` posts a reversing entry against the original settle, capped at the original charge (sum of refunds ≤ charge, checked under lock). Never edits the original.
+
+### 4.7 Problems you didn't list that will bite
+
+- **Reservation leak.** The process dies between reserve and settle. The sweeper expires `held` reservations after `expires_at` (request timeout + margin) and releases them. If the event shows up later, settle charges from `available` directly (possibly overrun → write-off) and recon flags it.
+- **Overrun.** The provider reports more tokens than the bound (e.g. hidden reasoning tokens). Charge what we can within headroom, write off the rest, and count overruns as a metric. The mock provider has an `overrun` scenario.
+- **Cache path.** `CacheInterceptor` returns before the handler. It must still produce a `cache_hit` event and release the reservation.
+
+---
+
+## 5. Slices (build order)
+
+Status legend: ⬜ not started · 🟨 in progress · ✅ done · 🔁 needs fix-up
+
+| # | Slice | Status |
+| --- | --- | --- |
+| 1 | Mock provider + integration test harness | ✅ 2026-12-19, branch `feat/billing-s1-mock-harness` (local, not pushed). Design per build prompt; see change log |
+| 2 | Accurate token capture: stream usage, failures, abort on disconnect | ⬜ |
+| 3 | Usage events: idempotent metering on every path | ⬜ |
+| 4 | Rate cards and rating | ⬜ |
+| 5 | Double-entry ledger + prepaid wallet (no hot-path wiring) | ⬜ |
+| 6 | Reserve / settle / release on the hot path | ⬜ |
+| 7 | Budgets and limits per tenant and per key | ⬜ |
+| 8 | Postpaid: Stripe meters, invoices, webhook inbox | ⬜ |
+| 9 | Reconciliation + drift report + fix | ⬜ |
+| 10 | Dashboard pages | ⬜ |
+
+Every slice must leave `npm run lint:ci`, `npx tsc --noEmit`, `npm test`,
+`npm run test:int` (from slice 1 on) and `npm run build` green.
+
+---
+
+### Slice 1: Mock provider + integration test harness
+
+**Goal:** run the full gateway end to end with no paid provider, and have a
+real-Postgres test harness that every later slice builds on.
+
+**Touches:** `src/modules/providers/adapters/mock/` (new),
+`providers.module.ts`, `router/model-map.constant.ts`,
+`config/config.schema.ts` + `config.service.ts`,
+`common/dto/stream-chunk.dto.ts` (additive), `provider-status.service.ts`
+(mock must not probe the network), `scripts/seed-mock.ts` (new),
+`test/` (new integration config + helpers), `package.json` scripts,
+`.env.example`.
+
+**Migrations:** none.
+
+**Design:**
+- `MockAdapter` (`name = 'mock'`), registered only when `MOCK_PROVIDER_ENABLED=true`. Joi: boolean, default `false`, and **startup fails if true while `NODE_ENV=production`**.
+- Routing: `mock-` prefix → `mock` in `MODEL_PREFIX_MAP` (so `RateLimitGuard`'s inference works too).
+- Deterministic tokens: prompt = `ceil(utf8Bytes(all message contents) / 4) + 4 × messages`; completion = `min(max_tokens ?? 64, 64)` words `"tok"`, one word per stream chunk.
+- Scenarios by model name:
+  - `mock-default`: normal.
+  - `mock-fail-before`: throws a `GatewayError` (`provider_unavailable`, `retryable: false`, 503) before any output, in both `complete` and `completeStream`.
+  - `mock-fail-midstream`: streams 5 chunks, then throws; `complete` throws after a delay.
+  - `mock-slow`: `MOCK_CHUNK_DELAY_MS` (default 25) between chunks.
+  - `mock-overrun`: reports `completionTokens = (max_tokens ?? 64) + 10`.
+  - `mock-no-usage`: stream ends without usage on the final chunk.
+- `StreamChunk` gets optional `usage?: { promptTokens: number; completionTokens: number }`. Mock fills it on the final `done` chunk (except `mock-no-usage`). Nothing consumes it yet.
+- `scripts/seed-mock.ts`: idempotent; creates tenant `mock-tenant`, an API key (prints the raw key once), and a `mock` provider config with a dummy encrypted key. Needs no real provider keys.
+- Integration harness:
+  - `test/jest-integration.json`, files `*.int-spec.ts`, `runInBand`, so `npm test` does not pick them up.
+  - `globalSetup`: refuse unless the `TEST_DATABASE_URL` DB name ends in `_test` and the `TEST_REDIS_URL` DB index is not 0; then `prisma migrate reset --force --skip-seed` against it.
+  - Helpers: `createTestApp()` (real `AppModule`, same pipes/filters/middleware as `main.ts`), `seedTenantWithMockProvider()`, `waitFor(predicate, timeoutMs)`, `truncateAll()` between files, and an SSE parse helper.
+  - `npm run test:int`.
+
+**Acceptance criteria:**
+1. `POST /v1/chat/completions {model:"mock-default"}` returns 200 with OpenAI-shaped body and deterministic `usage`.
+2. Streaming `mock-default` returns SSE chunks then `data: [DONE]`.
+3. `mock-fail-before` returns 503 with the structured error body and `request_id`.
+4. `mock-fail-midstream` streaming emits 5 content chunks, then `{error:true}`, then `[DONE]`.
+5. After a successful call, a `requests` row appears (async `UsageJob` really ran against the test DB).
+6. With `MOCK_PROVIDER_ENABLED` unset, `mock-default` does not route to the mock (404 provider not registered, or no config).
+7. `NODE_ENV=production` + `MOCK_PROVIDER_ENABLED=true` fails config validation.
+8. Existing 514 unit tests still pass.
+
+**Tests:** unit for `MockAdapter` (every scenario, token math, `estimateTokens`, `mapError`), config schema cases, the prefix map; integration for criteria 1–6.
+
+**Verify manually:** `createdb llmgateway_test`; run the seed against the dev DB; start the app with `MOCK_PROVIDER_ENABLED=true`; `curl` a normal and a `-N` streaming request with the printed key.
+
+---
+
+### Slice 2: Accurate token capture
+
+**Goal:** every call, including failed and abandoned streams, yields correct
+or explicitly estimated token counts. This fixes defects 1, 2 and 7 for analytics before billing exists.
+
+**Touches:** three real adapters + mock, `IProviderAdapter.completeStream(request, apiKey, signal?)`, `StreamService` (returns `StreamOutcome {outcome, usage, usageSource, content, firstChunkMs, totalMs}`, listens for client `close`), `GatewayService` (both paths enqueue usage on error too, with the right `status`), `UsageJob` (made idempotent: `createRequest` → upsert-or-skip on id; `usage_daily` increment only when the request row was newly inserted, in one transaction).
+
+**Migrations:** none (maybe `requests.status` values documented: `success | error | error_midstream | client_disconnected | cached`).
+
+**Acceptance:** streamed `mock-default` records exact prompt/completion tokens; `mock-fail-midstream` records `error_midstream` with estimated completion tokens; `mock-fail-before` (non-stream and stream) records an `error` row; a client disconnect aborts the adapter (mock observes `signal.aborted`) and records `client_disconnected`; re-processing the same `UsageJob` twice leaves `usage_daily` unchanged. Real adapters: unit tests with mocked SDK streams prove usage extraction (OpenAI `include_usage`, Anthropic `message_start`/`message_delta`, Gemini `usageMetadata`) and that `signal` is forwarded. **No real API calls.**
+
+**Tests:** unit per adapter; `StreamService` outcome matrix; integration for each mock scenario + disconnect (supertest request aborted mid-stream) + duplicate job replay.
+
+**Verify:** `curl -N` against `mock-slow` and Ctrl-C midway; the `requests` row shows `client_disconnected` and fewer tokens.
+
+---
+
+### Slice 3: Usage events and idempotent metering
+
+**Goal:** an append-only, idempotent `usage_events` table written for every gateway request on every path, keyed by a server-generated id (fixes defect 3).
+
+**Touches:** new `billing/metering/` (`UsageRecorder`, repository); `RequestIdMiddleware` untouched, but `GatewayService`/`CacheInterceptor` now generate `usageEventId` (`req.usageEventId`, set early, e.g. in a tiny middleware or `AuthGuard` successor) and pass `client_request_id` separately; `requests.id` switches to the server id (client id stored in a new `requests.clientRequestId`).
+
+**Migrations:** `usage_events`, `usage_ingest_conflicts`; `requests.clientRequestId`.
+
+**Design:** `UsageRecorder.record(event)`: inline after `res.end()`, `INSERT … ON CONFLICT (id) DO NOTHING RETURNING id`; on conflict compare `payload_hash`, log a conflict row if different. On DB error enqueue `billing-settle` BullMQ job with the same payload (attempts 10, exponential). The existing `UsageJob` keeps doing analytics.
+
+**Acceptance:** one event per request for all five outcomes; `X-Request-Id: not-a-uuid` and a reused `X-Request-Id` are both metered correctly (regression for defect 3); replaying the same event 3× → one row; same id + different payload → one row + one conflict; DB down during inline record → event lands via retry once DB is back (integration: simulate by making the repository throw once).
+
+**Tests:** unit for canonical payload hashing; integration for the above, plus a 200-concurrent-request run asserting `count(usage_events) = 200`.
+
+**Verify:** fire mixed scenarios with a script; `SELECT outcome, count(*) FROM usage_events GROUP BY 1`.
+
+---
+
+### Slice 4: Rate cards and rating
+
+**Goal:** turn a usage event into an exact µcr charge using the effective-dated, tenant-aware, tiered, marked-up rate card. Charges recorded; no wallet yet.
+
+**Touches:** `billing/rating/` (`RatingService` pure functions + `RateCardService`/repository + admin controller under `AdminGuard`), seed of the default card from `model_pricing` + `TOKENS_PER_CREDIT`.
+
+**Migrations:** `rate_cards`, `rate_card_versions` (+ immutability trigger), `rate_card_items`, `usage_period_totals`, `usage_charges`.
+
+**Design:** `rate(eventTokens, versionItems, periodTotalsBefore, markupBps) → {input_ucr, output_ucr, markup_ucr, total_ucr}`, integer maths only, `ceil` once per event at the end. Tenant card falls back to the default card per model. Unknown model → event recorded, charge `billable=false`, recon finding later. Rating runs in the same transaction as the event insert (extends slice 3's transaction).
+
+**Admin API:** `POST /api/v1/admin/rate-cards/:id/versions` (future `effective_from` only), `GET …/versions`, `GET /api/v1/billing/rate-card` (tenant's effective card).
+
+**Acceptance:** golden tests for tier-boundary crossing; **property test: for random token sequences, Σ incremental charges = rate(total) regardless of order**; a version scheduled at T prices calls that start at T−1ms old and at T new; editing an effective version is rejected by the DB; tier prices that increase are rejected.
+
+**Tests:** unit (pure rating, property test with a seeded PRNG, no new dependency needed), integration (version switch, tenant override, unknown model).
+
+---
+
+### Slice 5: Double-entry ledger + prepaid wallet
+
+**Goal:** a correct ledger and wallet, proven under concurrency, before it touches the hot path.
+
+**Touches:** `billing/ledger/` (`LedgerService.post(entry, postings)`, the **only** writer; sorts account updates by id; idempotency key), `billing/wallet/` (`WalletService.grant`, `balance`, `history`), admin grant endpoint, tenant wallet + ledger read endpoints.
+
+**Migrations:** `ledger_accounts` (+ CHECK), `journal_entries`, `ledger_postings` (+ deferred balance trigger, append-only trigger), `billing_accounts`. Backfill: every existing tenant gets accounts + a prepaid `billing_accounts` row with 0 balance.
+
+**Acceptance:** an unbalanced entry is rejected by the DB even when bypassing `LedgerService` (raw SQL test); UPDATE/DELETE of postings rejected; grant is idempotent on key; **concurrency: 500 parallel 1-credit debits against a 100-credit wallet → exactly 100 succeed, final balance 0, I1–I2 hold**; balance API returns decimal strings.
+
+**API:** `POST /api/v1/admin/tenants/:id/credits {amount, idempotency_key, memo}`, `GET /api/v1/billing/wallet`, `GET /api/v1/billing/ledger?cursor=` (tenant-scoped, keyset-paginated).
+
+---
+
+### Slice 6: Reserve / settle / release on the hot path
+
+**Goal:** wire the wallet into every request. Overspend is impossible.
+
+**Touches:** `BillingGuard` (after `RateLimitGuard`), `ReservationService`, `max_tokens` injection (D5) in the DTO → `GatewayRequest` path, `UsageRecorder` settle transaction (event + charge + journal + reservation), release on pre-output failure and on cache hit, sweeper (`@Cron` every minute via BullMQ, same pattern as `DailyCloseJob`), response headers `X-Credits-Remaining`, `X-Credits-Charged` (non-stream only). ADR-006 in `docs/decisions/`.
+
+**Migrations:** `reservations`.
+
+**Errors:** `402 {error:"insufficient_credits", message, required_credits, available_credits, request_id}`.
+
+**Acceptance (the headline test):** wallet funded with F, **1,000 concurrent streamed and non-streamed mock requests across scenarios**, repeated 20 runs: no 5xx; every rejection is a clean 402; I1–I7 hold; `available >= 0` at every sampled point; final `available = F − Σ charges`; zero `held` reservations after the sweeper. Also: kill-switch test where settle throws (reservation stays held → sweeper releases → recon will flag); overrun scenario writes off and counts; cache hit releases the full reservation. Benchmark script `scripts/bench-reserve.ts` reports p50/p99 added latency and reserves/s on one wallet.
+
+---
+
+### Slice 7: Budgets and limits
+
+**Goal:** monthly budgets per tenant and per API key: soft alert at 80%, hard block at 100%, exact under concurrency.
+
+**Touches:** `billing/budgets/`, `ReservationService` (budget rows locked in the same transaction, fixed lock order), settle moves reserved → spent, alerts on threshold crossing (insert into `budget_alerts`, log + `X-Budget-Warning` header). **Removes** the old `monthlyBudgetUsd` flag path from `UsageJob`/`RateLimitGuard` (keep the column, mark deprecated, migrate its value into a tenant budget).
+
+**Migrations:** `budgets`, `budget_periods` (+ CHECK), `budget_alerts`; data migration from `tenants.monthlyBudgetUsd`.
+
+**Errors:** `402 {error:"budget_exceeded", scope:"api_key"|"tenant", budget_id, limit_credits, used_credits, resets_at, request_id}`.
+
+**Acceptance:** 1,000 concurrent requests against a key budget allowing ~100 → spent never exceeds the limit; tenant budget and key budget interact correctly (whichever binds first); exactly one 80% alert per period under concurrency; new month → new period row, block lifts with no cron.
+
+---
+
+### Slice 8: Postpaid with Stripe (test mode)
+
+**Goal:** postpaid tenants run against a credit limit, usage syncs to a Stripe Billing Meter in hourly windows, Stripe invoices come back into the ledger.
+
+**Prereq (user):** free Stripe account, test-mode secret key in `.env` as `STRIPE_SECRET_KEY=sk_test_…` (startup **refuses `sk_live_`**), Stripe CLI optional (for webhooks; without it, invoice status is polled).
+
+**Touches:** `billing/stripe/` with a `StripeGateway` interface: `RealStripeGateway` (official `stripe` npm SDK, free) and `FakeStripeGateway` (in-memory, used by all automated tests); customer + subscription provisioning on switch to postpaid; hourly `MeterSyncJob` (closed windows only, §4.5; identifier `{tenant}:{window_start}:{seq}`); webhook endpoint with signature verification → `stripe_webhook_inbox` (idempotent on `event.id`) → processor posts invoice / payment journals.
+
+**Migrations:** `stripe_meter_pushes`, `stripe_webhook_inbox`, `invoices`; `billing_accounts` Stripe columns.
+
+**Verify against Stripe docs during the slice:** meter event identifier dedupe window, maximum event age, value type (integer?), test clock support for advancing a billing period.
+
+**Acceptance:** with the fake, pushing the same window twice sends one meter event; a failed push retries and doesn't double-count; replaying the same webhook 5× posts one journal; invoice → AR → payment postings balance. Manual: one end-to-end run against real Stripe test mode using a **test clock** to close a period and produce a real test invoice.
+
+*Split point if the build chat runs long: 8a = meter sync, 8b = invoices + webhooks.*
+
+---
+
+### Slice 9: Reconciliation + drift report + fix
+
+**Goal:** prove the books are right, find it when they aren't, fix it without editing history.
+
+**Touches:** `billing/reconciliation/` (`ReconService` with one class per check, hourly job + `POST /api/v1/admin/recon/runs`), findings API, resolve actions, `scripts/inject-drift.ts` (test DB only; uses a session flag to bypass append-only triggers).
+
+**Checks:** I1–I8 from §3.3, plus `reservation_stuck`, `event_without_charge`, `charge_mismatch` (re-rate vs stored), `ingest_conflict`, `meter_vs_ledger`, `invoice_vs_ledger`, `unknown_model_unbilled`.
+
+**Fixes:** automatic only for **derived** data (recompute cached balance, re-settle an event that has no charge, release a stuck reservation, push a meter delta). Money corrections need an explicit admin `adjustment` entry with a memo, linked from the finding.
+
+**Acceptance:** clean run on a large seeded history → 0 findings; inject K instances of each drift type → 100% detected, each with the right check code and delta; resolve → rerun → 0 open; timing for reconciling 100k events reported.
+
+---
+
+### Slice 10: Dashboard pages
+
+**Goal:** four plain pages on the existing dashboard shell.
+
+- **Wallet:** balance, reserved, credit limit (postpaid), recent grants, budgets with % bars and alert state.
+- **Usage:** credits and tokens by model and by API key over a date range (new endpoint aggregating `usage_charges` joined to events).
+- **Ledger:** keyset-paginated journal history with postings expandable per entry.
+- **Drift report:** latest runs, open findings by check, resolve button (admin secret required).
+
+**Acceptance:** each page works against seeded mock data, handles empty and error states, uses existing `api-client.ts` patterns. Screenshots go in `docs/plans/usage-billing-screens/`.
+
+---
+
+## 6. Numbers to measure (resume and interview)
+
+Only claim what a script in the repo reproduces. Record results here as slices land.
+
+| Metric | How | Result |
+| --- | --- | --- |
+| Ledger drift under concurrency | slice 6 test: 1,000 concurrent mixed requests × 20 runs; check I1–I7 | — |
+| Overspend events | same runs: count of `available < min_balance` (should be 0, DB-enforced) and overrun write-offs | — |
+| Duplicate safety | replay all events 3× in shuffled order; compare balance snapshot hash | — |
+| Hot-path cost of reservation | `bench-reserve.ts`: p50/p99 added latency, reserves/s on one wallet (MacBook, local PG) | — |
+| Stream failure metering coverage | % of midway failures/disconnects that yield an event (target 100%), exact vs estimated split | — |
+| Drift detection | `inject-drift.ts`: detection rate per drift type, false positives on clean data, time for 100k events | — |
+| Stripe sync accuracy | Σ meter quantity vs Σ ledger revenue per period (fake + one real test-mode run) | — |
+| Test count | before/after; unit vs integration vs concurrency | 514 unit before · after slice 1: 556 unit (39 suites) + 30 integration (3 suites) |
+
+---
+
+## 7. Out of scope (and why)
+
+- Live-mode payments, tax, multi-currency, proration, plan changes, dunning, credit expiry.
+- Self-serve top-ups via Stripe Checkout (admin grants are enough for the demo; a test-mode Checkout could be a stretch item after slice 10).
+- Volume (all-units) tiers (D9), re-rating history, client `Idempotency-Key`.
+- Per-user (`x-user-id`) billing; org/team hierarchy.
+- Escrow sharding for hot wallets (documented in ADR-006, not built).
+- Kafka/event sourcing frameworks: the Postgres append-only tables are the event log.
+- Production deployment of any of this. AWS is not touched.
+
+---
+
+## 8. Change log
+
+- 2026-12-19: plan written. User decisions: inject a default `max_tokens` cap (D5); Homebrew Postgres + `llmgateway_test` (D16); Stripe test account to be created (free) before slice 8.
+- 2026-12-19: **slice 1 done** on `feat/billing-s1-mock-harness`. The build
+  prompt superseded parts of §5 "Slice 1"; deviations:
+  - Scenarios are **message directives** (`[[mock:fail_before]]`,
+    `fail_after=N`, `slow=MS`, `no_usage`, `retryable_once`) in the last user
+    message, not model names. Models are `mock-small` / `mock-large` (any
+    `mock-*`), not `mock-default` / `mock-fail-*`.
+  - Token maths: prompt = `ceil(chars/4)` (directives stripped), not UTF-8
+    bytes/4 + 4 per message; completion = `max_tokens ?? 50`, no cap of 64.
+  - **No `overrun` scenario yet** and no `MOCK_CHUNK_DELAY_MS` (replaced by
+    `slow=MS`). Slice 6 must add `[[mock:overrun]]` before its overrun test.
+    Slice 2 likely wants an abort-aware scenario too (mock observing `signal`).
+  - Harness: `globalSetup` creates the DB if missing + `prisma migrate deploy`
+    (not `migrate reset`); each test file truncates all app tables. Settings come
+    from committed `.env.test`; `TEST_DATABASE_URL` / `TEST_REDIS_URL` override
+    it. Guard is stricter than D16: Redis index must be exactly 15, and hosts
+    must be local.
+  - `fail_before` on a **stream** returns 200 + `{"error":true}` + `[DONE]`
+    (headers are flushed before the generator runs). Non-stream returns 503.
+  - Small refactor: `src/app.setup.ts` holds the global pipe/filter setup shared
+    by `main.ts` and the test app. `tsconfig.json` now includes `test/` and the
+    seed script (typecheck + lint); `tsconfig.build.json` is pinned to `src/`.
+  - `'mock'` added to the provider-config DTO enum so admins can configure it.
+  - Observed (expected, slice 2 scope): a `fail_after` stream is still recorded
+    in `requests` as `success` with `promptTokens = 0`.

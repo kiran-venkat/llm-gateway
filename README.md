@@ -146,10 +146,76 @@ Every table has a `tenantId` UUID column. `BaseRepository` enforces it on every 
 ### Running tests
 
 ```bash
-npm test            # 490 unit tests (3 skipped — require live provider keys)
-npm run test:e2e    # integration tests (requires running DB + Redis)
+npm test            # unit tests only (3 skipped — require live provider keys)
+npm run test:int    # integration tests against real Postgres + Redis (see below)
 npm run test:cov    # coverage report
 ```
+
+### Integration tests (`npm run test:int`)
+
+Runs `test/**/*.int-spec.ts` in band against a real local Postgres and Redis,
+using the free `mock` provider (no paid API calls). Settings come from the
+committed `.env.test` (dummy values only):
+
+- Postgres: `postgresql://gateway@localhost:5432/llmgateway_test`
+- Redis: `redis://localhost:6379/15`
+
+Override with `TEST_DATABASE_URL` / `TEST_REDIS_URL`. The harness **refuses to
+run** unless the host is local, the database name ends in `_test` and the Redis
+DB index is 15. Global setup creates the database if it is missing and runs
+`prisma migrate deploy`; each test file truncates every app table and flushes
+Redis DB 15 between tests. Set `TEST_LOG=1` to see app logs.
+
+Helpers in `test/integration/helpers/`: `bootApp()`, `resetDb()`,
+`flushRedis()`, `seedMockTenant()`, `waitFor()`, SSE parsing.
+
+### Mock provider
+
+A deterministic, offline provider for tests and demos. Enable it with
+`MOCK_PROVIDER_ENABLED=true` (default `false`). Startup **fails** if it is
+enabled with `NODE_ENV=production`.
+
+- Models: any `mock-*` name, e.g. `mock-small`, `mock-large`.
+- Prompt tokens: `ceil(chars of all message contents / 4)` (directives excluded).
+- Completion: `max_tokens` (default 50) words `tok1 tok2 …`; streams one SSE
+  chunk per token. The final internal stream chunk carries `usage`.
+
+Put scenario directives in the **last user message** (several are allowed;
+they are stripped before counting tokens):
+
+| Directive | Effect |
+| --- | --- |
+| _(none)_ | Success |
+| `[[mock:fail_before]]` | `503 provider_unavailable` (not retryable) before any output |
+| `[[mock:fail_after=N]]` | Stream: N chunks, then the error (`{"error":true}`, `[DONE]`). Non-stream: 503 |
+| `[[mock:slow=MS]]` | Wait MS between stream chunks, or once before a non-stream reply |
+| `[[mock:no_usage]]` | Final stream chunk carries no usage |
+| `[[mock:retryable_once]]` | Non-stream: first attempt fails retryably, the gateway's retry succeeds |
+
+### Manual testing with the mock (port 3100)
+
+Uses a separate database and Redis DB so it never touches the main dev or demo
+data:
+
+```bash
+createdb -h localhost -U gateway llmgateway_billing_dev
+export DATABASE_URL=postgresql://gateway@localhost:5432/llmgateway_billing_dev
+export ENCRYPTION_KEY=$(openssl rand -hex 32)   # keep it for the server too
+npx prisma migrate deploy
+npx ts-node scripts/seed-mock.ts   # idempotent; prints the API key once
+
+npm run build
+NODE_ENV=development PORT=3100 REDIS_URL=redis://localhost:6379/14 \
+  ADMIN_SECRET=dev-secret-123 MOCK_PROVIDER_ENABLED=true node dist/main
+
+curl -N localhost:3100/v1/chat/completions \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"mock-small","stream":true,"max_tokens":5,
+       "messages":[{"role":"user","content":"hi [[mock:fail_after=3]]"}]}'
+```
+
+`scripts/seed-mock.ts` refuses any database that is not on localhost or not
+named `llmgateway_billing_dev` / `*_test`.
 
 ### Adding a new provider
 
