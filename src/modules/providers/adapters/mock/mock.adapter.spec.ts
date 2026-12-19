@@ -1,4 +1,5 @@
 import {
+  abortableSleep,
   MockAdapter,
   MOCK_DEFAULT_COMPLETION_TOKENS,
   parseMockRequest,
@@ -385,6 +386,131 @@ describe('MockAdapter', () => {
       } finally {
         jest.useRealTimers();
       }
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // AbortSignal
+  // -------------------------------------------------------------------------
+
+  describe('completeStream with an AbortSignal', () => {
+    afterEach(() => jest.useRealTimers());
+
+    it('abort during slow=MS stops promptly, without waiting out the delay', async () => {
+      jest.useFakeTimers();
+      const controller = new AbortController();
+      const it = adapter
+        .completeStream(
+          makeRequest('[[mock:slow=10000]]', { maxTokens: 50 }),
+          'k',
+          controller.signal,
+        )
+        [Symbol.asyncIterator]();
+
+      await expect(it.next()).resolves.toMatchObject({
+        value: { content: 'tok1 ' },
+      });
+      const second = it.next(); // now sleeping 10s before tok2
+      await jest.advanceTimersByTimeAsync(5);
+      controller.abort();
+
+      // Resolves with no timer advance: the sleep was cut short.
+      await expect(second).resolves.toEqual({ done: true, value: undefined });
+      expect(jest.getTimerCount()).toBe(0);
+      expect(adapter.abortObservations).toHaveLength(1);
+      expect(adapter.abortObservations[0]).toMatchObject({
+        model: 'mock-small',
+        chunksYielded: 1,
+        completionTokensPlanned: 50,
+      });
+    });
+
+    it('an already-aborted signal yields nothing', async () => {
+      const controller = new AbortController();
+      controller.abort();
+      const run = await drain(
+        adapter.completeStream(makeRequest('hi'), 'k', controller.signal),
+      );
+      expect(run.chunks).toHaveLength(0);
+      expect(run.error).toBeUndefined();
+      expect(adapter.abortObservations).toHaveLength(1);
+    });
+
+    it('records the abort when the consumer aborts then calls return()', async () => {
+      const controller = new AbortController();
+      const it = adapter
+        .completeStream(
+          makeRequest('hi', { maxTokens: 5 }),
+          'k',
+          controller.signal,
+        )
+        [Symbol.asyncIterator]();
+      await it.next();
+      await it.next();
+      controller.abort();
+      await it.return?.();
+
+      expect(adapter.abortObservations).toEqual([
+        expect.objectContaining({ chunksYielded: 1 }),
+      ]);
+    });
+
+    it('a stream that completes normally records no abort', async () => {
+      const controller = new AbortController();
+      const run = await drain(
+        adapter.completeStream(
+          makeRequest('hi', { maxTokens: 2 }),
+          'k',
+          controller.signal,
+        ),
+      );
+      expect(run.chunks).toHaveLength(3);
+      expect(adapter.abortObservations).toHaveLength(0);
+    });
+
+    it('keeps at most 100 observations', async () => {
+      for (let i = 0; i < 105; i++) {
+        const controller = new AbortController();
+        controller.abort();
+        await drain(
+          adapter.completeStream(makeRequest('hi'), 'k', controller.signal),
+        );
+      }
+      expect(adapter.abortObservations).toHaveLength(100);
+    });
+  });
+
+  describe('abortableSleep', () => {
+    afterEach(() => jest.useRealTimers());
+
+    it('resolves after ms without a signal', async () => {
+      jest.useFakeTimers();
+      let done = false;
+      const p = abortableSleep(100).then(() => {
+        done = true;
+      });
+      await jest.advanceTimersByTimeAsync(99);
+      expect(done).toBe(false);
+      await jest.advanceTimersByTimeAsync(1);
+      await p;
+      expect(done).toBe(true);
+    });
+
+    it('resolves at once on abort and clears its timer', async () => {
+      jest.useFakeTimers();
+      const controller = new AbortController();
+      const p = abortableSleep(100_000, controller.signal);
+      controller.abort();
+      await expect(p).resolves.toBeUndefined();
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it('resolves immediately for an already-aborted signal', async () => {
+      const controller = new AbortController();
+      controller.abort();
+      await expect(
+        abortableSleep(100_000, controller.signal),
+      ).resolves.toBeUndefined();
     });
   });
 

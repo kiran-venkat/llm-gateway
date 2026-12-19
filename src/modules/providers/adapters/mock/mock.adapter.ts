@@ -94,6 +94,42 @@ function sleep(ms: number): Promise<void> {
 }
 
 /**
+ * Wait `ms`, or less: resolves as soon as `signal` aborts (never rejects).
+ * The timer and the listener are both cleaned up either way.
+ */
+export function abortableSleep(
+  ms: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (!signal) return sleep(ms);
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/** What a stream looked like when the mock noticed its signal was aborted. */
+export interface MockAbortObservation {
+  model: string;
+  /** Content chunks already yielded when the abort was observed. */
+  chunksYielded: number;
+  /** Completion tokens the request would have produced without the abort. */
+  completionTokensPlanned: number;
+  observedAt: Date;
+}
+
+/** Keep only the most recent observations so a long-lived app cannot leak. */
+const MAX_ABORT_OBSERVATIONS = 100;
+
+/**
  * Deterministic, free, offline provider for tests and demos.
  *
  * - Never makes a network call; the apiKey argument is ignored.
@@ -112,6 +148,12 @@ export class MockAdapter implements IProviderAdapter {
    * its retry, so the second call on that object succeeds.
    */
   private readonly failedOnce = new WeakSet<GatewayRequest>();
+
+  /**
+   * Streams that stopped because their AbortSignal fired, newest last.
+   * Lets tests prove a client disconnect reached the provider call.
+   */
+  readonly abortObservations: MockAbortObservation[] = [];
 
   async complete(
     request: GatewayRequest,
@@ -147,6 +189,7 @@ export class MockAdapter implements IProviderAdapter {
   async *completeStream(
     request: GatewayRequest,
     _apiKey: string,
+    signal?: AbortSignal,
   ): AsyncIterable<StreamChunk> {
     const { scenario, messages } = parseMockRequest(request.messages);
 
@@ -157,30 +200,48 @@ export class MockAdapter implements IProviderAdapter {
     const promptTokens = this.estimateTokens(messages);
     const completionTokens = this.completionTokens(request);
     const words = this.tokenWords(completionTokens);
+    let yielded = 0;
 
-    for (let i = 0; i < words.length; i++) {
-      if (scenario.failAfter !== undefined && i >= scenario.failAfter) {
+    try {
+      for (let i = 0; i < words.length; i++) {
+        if (signal?.aborted) return;
+        if (scenario.failAfter !== undefined && i >= scenario.failAfter) {
+          throw this.unavailable(false);
+        }
+        if (scenario.slowMs && i > 0) {
+          await abortableSleep(scenario.slowMs, signal);
+          if (signal?.aborted) return;
+        }
+        yield { content: `${words[i]} `, index: i, done: false };
+        yielded++;
+      }
+
+      if (signal?.aborted) return;
+      if (scenario.failAfter !== undefined) {
+        // fail_after=N with N >= completion length: fail after the last chunk.
         throw this.unavailable(false);
       }
-      if (scenario.slowMs && i > 0) {
-        await sleep(scenario.slowMs);
+
+      yield {
+        content: '',
+        index: words.length,
+        done: true,
+        ...(!scenario.noUsage && {
+          usage: { promptTokens, completionTokens },
+        }),
+      };
+    } finally {
+      // Runs whether the loop saw the abort itself or the consumer called
+      // return() on the iterator after aborting.
+      if (signal?.aborted) {
+        this.recordAbort({
+          model: request.model,
+          chunksYielded: yielded,
+          completionTokensPlanned: completionTokens,
+          observedAt: new Date(),
+        });
       }
-      yield { content: `${words[i]} `, index: i, done: false };
     }
-
-    if (scenario.failAfter !== undefined) {
-      // fail_after=N with N >= completion length: fail after the last chunk.
-      throw this.unavailable(false);
-    }
-
-    yield {
-      content: '',
-      index: words.length,
-      done: true,
-      ...(!scenario.noUsage && {
-        usage: { promptTokens, completionTokens },
-      }),
-    };
   }
 
   /** ceil(total chars of all message contents / 4), directives stripped. */
@@ -203,6 +264,13 @@ export class MockAdapter implements IProviderAdapter {
       retryable: false,
       statusCode: 500,
     };
+  }
+
+  private recordAbort(observation: MockAbortObservation): void {
+    this.abortObservations.push(observation);
+    if (this.abortObservations.length > MAX_ABORT_OBSERVATIONS) {
+      this.abortObservations.shift();
+    }
   }
 
   private completionTokens(request: GatewayRequest): number {

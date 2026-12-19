@@ -12,7 +12,8 @@ export interface StreamChunk {
   done: boolean;
   /**
    * Provider-reported token usage. Optional; when present it is set on the
-   * final (done: true) chunk only. Not consumed by StreamService yet.
+   * final (done: true) chunk only. StreamService uses it for metering;
+   * without it the usage is estimated.
    */
   usage?: StreamChunkUsage;
 }
