@@ -1,6 +1,6 @@
 # Plan: AI usage billing engine
 
-Status: **slice 2b done (local branch `feat/billing-s2b-adapter-usage`, awaiting planning review), slice 3 next**
+Status: **slice 3 done (local branch `feat/billing-s3-usage-events`, awaiting planning review), slice 4 next**
 Owner: Kiran. Plan/review chat: Claude (planning). Build chats: one per slice.
 Last updated: 2026-12-19
 
@@ -44,7 +44,7 @@ Last updated: 2026-12-19
    three adapters asks the provider for stream usage.
 2. ✅ *Fixed in 2a + 2b.* **Failed calls are not metered.** The non-streamed error path enqueues
    nothing. A stream that fails midway is recorded as `status: 'success'`.
-3. **Metering bypass via `X-Request-Id`.** `requests.id` is the client's
+3. ✅ *Fixed in 3 (server `usageEventId` keys `requests` and `usage_events`).* **Metering bypass via `X-Request-Id`.** `requests.id` is the client's
    `X-Request-Id`. A non-UUID or reused value makes `createRequest` throw
    on every retry, so the usage is lost and the call is free.
 4. **`UsageJob` is not idempotent.** If `createRequest` succeeds and a later
@@ -268,8 +268,8 @@ Status legend: ⬜ not started · 🟨 in progress · ✅ done · 🔁 needs fix
 | --- | --- | --- |
 | 1 | Mock provider + integration test harness | ✅ 2026-12-19, branch `feat/billing-s1-mock-harness` (local, not pushed). Reviewed: tsc, `test:int` 30/30 re-run by planning chat. Design per build prompt; see change log |
 | 2a | Token capture, gateway side (mock only): stream outcomes, deferred headers, abort on disconnect, failure metering, idempotent `UsageJob`, `test:int` in CI | ✅ reviewed (planning chat re-ran unit 599 + int 39/39); 2026-12-19, branch `feat/billing-s2a-token-capture` (local, not pushed; based on `feat/billing-s1-mock-harness`). CI job unverified until pushed. See change log |
-| 2b | Token capture, real adapters: OpenAI/Anthropic/Gemini stream usage + `signal` forwarding (SDKs mocked) | ✅ 2026-12-19, branch `feat/billing-s2b-adapter-usage` (local, not pushed; based on `feat/billing-s2a-token-capture`). Awaiting planning review. Real adapters verified with mocked SDKs only (no paid calls). See change log |
-| 3 | Usage events: idempotent metering on every path | ⬜ |
+| 2b | Token capture, real adapters: OpenAI/Anthropic/Gemini stream usage + `signal` forwarding (SDKs mocked) | ✅ reviewed (planning chat re-ran tsc, unit 635 + int 39/39); 2026-12-19, branch `feat/billing-s2b-adapter-usage` (local, not pushed; based on `feat/billing-s2a-token-capture`). Real adapters verified with mocked SDKs only (no paid calls). See change log |
+| 3 | Usage events: idempotent metering on every path | ✅ 2026-12-19, branch `feat/billing-s3-usage-events` (local, not pushed; based on `feat/billing-s2b-adapter-usage`). Awaiting planning review. Unit 700 + int 59/59 (×2). See change log |
 | 4 | Rate cards and rating | ⬜ |
 | 5 | Double-entry ledger + prepaid wallet (no hot-path wiring) | ⬜ |
 | 6 | Reserve / settle / release on the hot path | ⬜ |
@@ -488,7 +488,7 @@ Only claim what a script in the repo reproduces. Record results here as slices l
 | Stream failure metering coverage | % of midway failures/disconnects that yield an event (target 100%), exact vs estimated split | — |
 | Drift detection | `inject-drift.ts`: detection rate per drift type, false positives on clean data, time for 100k events | — |
 | Stripe sync accuracy | Σ meter quantity vs Σ ledger revenue per period (fake + one real test-mode run) | — |
-| Test count | before/after; unit vs integration vs concurrency | 514 unit before · after slice 1: 556 unit (39 suites) + 30 integration (3 suites) · after slice 2a: 599 unit (39 suites) + 39 integration (4 suites) · after slice 2b: 635 unit (40 suites, 3 skipped) + 39 integration (4 suites) |
+| Test count | before/after; unit vs integration vs concurrency | 514 unit before · after slice 1: 556 unit (39 suites) + 30 integration (3 suites) · after slice 2a: 599 unit (39 suites) + 39 integration (4 suites) · after slice 2b: 635 unit (40 suites, 3 skipped) + 39 integration (4 suites) · after slice 3: 700 unit (44 suites, 3 skipped) + 59 integration (5 suites, incl. a 200-concurrent-request run) |
 
 ---
 
@@ -621,3 +621,71 @@ Only claim what a script in the repo reproduces. Record results here as slices l
     `costUsd = 0`. No other int changes were needed.
   - Manual check: `llmgateway_billing_dev` dropped and recreated, then README
     steps only (no manual DB edits); slice 1/2a dev tenants are gone.
+- 2026-12-19 (planning review of 2b): accepted as built. Decisions for **slice 3**:
+  - **Defect 3 got quieter, not fixed, in 2a:** with `ON CONFLICT (id) DO NOTHING`
+    a reused client `X-Request-Id` now *silently drops* the second call's
+    metering (free call), and a non-UUID id still fails the `::uuid` cast.
+    Slice 3 fixes it by keying `requests.id` and `usage_events.id` on the
+    server-generated `usageEventId`.
+  - `usageEventId` is generated in `RequestIdMiddleware` (one extra line, same
+    place as the request id) rather than a new middleware, and echoed as
+    response header `X-Usage-Event-Id` (support + recon lookups).
+  - **Billing tables use snake_case columns** (`@map`/`@@map`), unlike the
+    existing camelCase tables: later slices are raw-SQL heavy. Enum-like
+    columns are `text` + `CHECK`, not Postgres enums (easier to evolve).
+  - `usage_events` is append-only (trigger blocks UPDATE/DELETE; tests clean up
+    with `TRUNCATE`, which row triggers don't see).
+  - Scope of metering: an event for every request that reaches
+    `GatewayService` or is a cache hit. Requests rejected by guards/validation
+    (401, 429 rate limit, 400) are not metered: no provider call happened.
+    Gateway errors before the provider call (no provider configured, decrypt
+    failure) map to `provider_error_before_output` with 0 tokens.
+  - The retry queue is **Bull v4** (`billing-settle`, `jobId = usageEventId`),
+    not BullMQ. If Redis is also down, the event is logged as structured JSON
+    and lost until the slice 6 sweeper / slice 9 recon (`requests` vs
+    `usage_events`) catches it. Accepted; an outbox is out of scope.
+  - Clock-skew clamp from §4.5 lands in slice 3 (`clock_skew_clamped bool`).
+- 2026-12-19 (slice 3 built, branch `feat/billing-s3-usage-events`): usage
+  events on every path. Deviations and notes for review:
+  - **"After the response" is one rule on every path:** `UsageRecorder.recordAfterResponse(res, event)`
+    registers on `res` 'finish' / 'close' (or `setImmediate` if already over)
+    and never runs synchronously. The stream path still calls it from
+    `onComplete`; for `error_before_output` (onComplete runs before the
+    controller sends the 503) the insert therefore waits for that 503 too.
+  - **`completed_at` is clamped with `occurred_at`** when skew is detected
+    (same gateway clock); the prompt only named `occurred_at`. The hash is of
+    the event as sent, so a replay of a clamped event is still `duplicate`.
+  - **`client_request_id` is NULL when the client sent no `X-Request-Id`**
+    (not the generated echo id), and is cut to 128 chars (the echoed header is
+    unchanged). Request strings (`model`, `requested_model`, `provider`) are
+    also cut to their column widths so an over-long model name cannot make
+    the insert fail forever.
+  - **Extra guards in the schema:** CHECKs for tokens ≥ 0, cost ≥ 0, hex hash,
+    and `cache_hit = (outcome = 'cache_hit')`; `usage_ingest_conflicts` is
+    unique on `(usage_event_id, incoming_payload_hash)` so a replayed conflict
+    is logged once; FKs use `ON DELETE RESTRICT`.
+  - **Duplicate check is a PK lookup without tenant scope** (documented in the
+    repository): the id is a global key and a cross-tenant reuse must surface
+    as a conflict, which it does.
+  - **Enqueue timeout:** `billing-settle` `queue.add` is raced against a 2s
+    (unref'd, cleared) timer, because Bull/ioredis queue commands offline and
+    would otherwise hang rather than fail when Redis is down.
+  - **Pre-provider gateway errors** (routing, no provider config, decrypt,
+    unknown provider) write a usage event (`provider` = `unknown` if routing
+    failed) but still write **no `requests` row**, as before: `UsageJob` is
+    unchanged. Slice 9 recon (`requests` vs `usage_events`) must expect that.
+  - `UsageJobData.requestId` was renamed to `usageEventId` (+ `clientRequestId`).
+    Jobs already queued in an old format would fail; only local queues exist.
+  - The request log API does not expose `clientRequestId` yet (shape kept).
+  - **Concurrency test:** 200 requests issued at once, client capped at 100
+    sockets, because macOS `kern.ipc.somaxconn = 128` resets 200 simultaneous
+    connects (ECONNRESET). Result: 200 rows, 200 distinct ids.
+  - **Found, not fixed (out of scope):** guards run before the ValidationPipe,
+    so a body RateLimitGuard cannot read (`messages` not an array, no `model`,
+    empty body) returns **500** instead of 400. Not metered either way (test
+    covers it). `--detectOpenHandles`: the 3 open handles are
+    `ProviderStatusService.checkProvider`'s uncleared probe timeout (T28, not
+    billing).
+  - Manual check (`llmgateway_billing_dev`, mock only): 10 mixed calls → 10
+    events, each with a `requests` row of the same id; a script bug first sent
+    7 empty bodies (500 from the guard) and those left no events.

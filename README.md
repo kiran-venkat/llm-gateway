@@ -229,6 +229,9 @@ curl -N localhost:3100/v1/chat/completions \
 # 5. Inspect what was metered
 psql -h localhost -U gateway llmgateway_billing_dev -c \
   'SELECT status, "promptTokens", "completionTokens", "costUsd" FROM requests ORDER BY "createdAt" DESC LIMIT 5;'
+# Billing source of truth (one row per metered request; id = X-Usage-Event-Id)
+psql -h localhost -U gateway llmgateway_billing_dev -c \
+  'SELECT outcome, usage_source, count(*) FROM usage_events GROUP BY 1,2 ORDER BY 1;'
 ```
 
 Lost the API key? A re-run of the seed does not print it again (raw keys are
