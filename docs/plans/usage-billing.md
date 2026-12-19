@@ -1,6 +1,6 @@
 # Plan: AI usage billing engine
 
-Status: **slice 2a done (local branch `feat/billing-s2a-token-capture`, awaiting planning review), slice 2b next**
+Status: **slice 2b done (local branch `feat/billing-s2b-adapter-usage`, awaiting planning review), slice 3 next**
 Owner: Kiran. Plan/review chat: Claude (planning). Build chats: one per slice.
 Last updated: 2026-12-19
 
@@ -39,10 +39,10 @@ Last updated: 2026-12-19
 
 ### Defects in today's metering that billing cannot sit on
 
-1. **Streaming token counts are wrong.** `GatewayService.completeStream`
+1. ✅ *Fixed in 2a + 2b.* **Streaming token counts are wrong.** `GatewayService.completeStream`
    records `promptTokens: 0, completionTokens: chunkCount`. None of the
    three adapters asks the provider for stream usage.
-2. **Failed calls are not metered.** The non-streamed error path enqueues
+2. ✅ *Fixed in 2a + 2b.* **Failed calls are not metered.** The non-streamed error path enqueues
    nothing. A stream that fails midway is recorded as `status: 'success'`.
 3. **Metering bypass via `X-Request-Id`.** `requests.id` is the client's
    `X-Request-Id`. A non-UUID or reused value makes `createRequest` throw
@@ -53,7 +53,7 @@ Last updated: 2026-12-19
 5. **Floats for money**, and pricing ignores effective dates.
 6. **Budgets are async.** Concurrent requests all pass the guard before the
    flag is set. The scope doc already admits overspend.
-7. **Client disconnect does not abort the provider call.** Tokens keep
+7. ✅ *Fixed in 2a + 2b (real adapters forward `signal`).* **Client disconnect does not abort the provider call.** Tokens keep
    being generated and billed by the provider.
 
 ---
@@ -267,8 +267,8 @@ Status legend: ⬜ not started · 🟨 in progress · ✅ done · 🔁 needs fix
 | # | Slice | Status |
 | --- | --- | --- |
 | 1 | Mock provider + integration test harness | ✅ 2026-12-19, branch `feat/billing-s1-mock-harness` (local, not pushed). Reviewed: tsc, `test:int` 30/30 re-run by planning chat. Design per build prompt; see change log |
-| 2a | Token capture, gateway side (mock only): stream outcomes, deferred headers, abort on disconnect, failure metering, idempotent `UsageJob`, `test:int` in CI | ✅ 2026-12-19, branch `feat/billing-s2a-token-capture` (local, not pushed; based on `feat/billing-s1-mock-harness`). CI job unverified until pushed. See change log |
-| 2b | Token capture, real adapters: OpenAI/Anthropic/Gemini stream usage + `signal` forwarding (SDKs mocked) | ⬜ |
+| 2a | Token capture, gateway side (mock only): stream outcomes, deferred headers, abort on disconnect, failure metering, idempotent `UsageJob`, `test:int` in CI | ✅ reviewed (planning chat re-ran unit 599 + int 39/39); 2026-12-19, branch `feat/billing-s2a-token-capture` (local, not pushed; based on `feat/billing-s1-mock-harness`). CI job unverified until pushed. See change log |
+| 2b | Token capture, real adapters: OpenAI/Anthropic/Gemini stream usage + `signal` forwarding (SDKs mocked) | ✅ 2026-12-19, branch `feat/billing-s2b-adapter-usage` (local, not pushed; based on `feat/billing-s2a-token-capture`). Awaiting planning review. Real adapters verified with mocked SDKs only (no paid calls). See change log |
 | 3 | Usage events: idempotent metering on every path | ⬜ |
 | 4 | Rate cards and rating | ⬜ |
 | 5 | Double-entry ledger + prepaid wallet (no hot-path wiring) | ⬜ |
@@ -488,7 +488,7 @@ Only claim what a script in the repo reproduces. Record results here as slices l
 | Stream failure metering coverage | % of midway failures/disconnects that yield an event (target 100%), exact vs estimated split | — |
 | Drift detection | `inject-drift.ts`: detection rate per drift type, false positives on clean data, time for 100k events | — |
 | Stripe sync accuracy | Σ meter quantity vs Σ ledger revenue per period (fake + one real test-mode run) | — |
-| Test count | before/after; unit vs integration vs concurrency | 514 unit before · after slice 1: 556 unit (39 suites) + 30 integration (3 suites) · after slice 2a: 599 unit (39 suites) + 39 integration (4 suites) |
+| Test count | before/after; unit vs integration vs concurrency | 514 unit before · after slice 1: 556 unit (39 suites) + 30 integration (3 suites) · after slice 2a: 599 unit (39 suites) + 39 integration (4 suites) · after slice 2b: 635 unit (40 suites, 3 skipped) + 39 integration (4 suites) |
 
 ---
 
@@ -573,3 +573,51 @@ Only claim what a script in the repo reproduces. Record results here as slices l
     `mock-tenant-s2a` was seeded (with the `.env.test` dummy key), and a
     `model_pricing` row for `mock/mock-small` was added to that dev DB. The
     integration tests insert the same price row into the test DB themselves.
+- 2026-12-19 (planning review of 2a): **pre-output `error` rows get `costUsd = 0`**
+  (tokens still recorded); providers don't bill calls that fail before
+  generation. Implemented in 2b. Delivered-token estimate stays chars/4 until
+  slice 6 revisits it (bytes/4 is the reservation *bound*, D6, not the estimate).
+  2b also adds a reproducible manual-dev env (committed `.env.billing-dev`
+  with dummy values, a start script, and a seed that re-encrypts the mock
+  provider key and upserts mock `model_pricing`), because 2a hit a dev
+  tenant whose key was encrypted with an unknown ENCRYPTION_KEY.
+- 2026-12-19: **slice 2b done** on `feat/billing-s2b-adapter-usage` (branched from
+  `feat/billing-s2a-token-capture`, not merged yet). Real adapters were tested
+  with mocked SDKs only; there was no check against real providers (no paid
+  calls). Deviations from the build prompt / §5 "Slice 2":
+  - `StreamChunk.usage` is now `StreamChunkUsageUpdate` (`Partial<StreamChunkUsage>`)
+    so a chunk can carry only `promptTokens`. `StreamOutcome.usage` stays complete.
+  - When the done chunk carries usage but some field was never reported
+    (e.g. Anthropic stream with no `message_delta`), the source is still
+    `provider` and the missing field falls back to the estimate. Merge logic is
+    an exported pure function `mergeUsage()` in `stream.service.ts`.
+  - On abort, adapters also skip the final done chunk if the SDK stream ends
+    without throwing, not only when it throws.
+  - Anthropic: `message_start.usage.output_tokens` and the nullable
+    `message_delta.usage.input_tokens` are ignored (prompt from `message_start`,
+    completion from `message_delta`, as specified).
+  - Gemini: `generateContentStream` also returns an aggregated `response`
+    promise that rejects when the stream fails or is aborted. Nothing awaited it,
+    so it was a latent unhandled rejection. The adapter now attaches a no-op catch.
+  - UsageJob forces `costUsd = 0` for `status = 'error'` even if a non-zero cost
+    was passed in. Budget check then adds 0.
+  - `upsertMockTenant()` (shared with the integration helpers) now always
+    rewrites the `mock` provider config with the current key; harmless for tests.
+    The `model_pricing` upsert lives only in `seed-mock.ts` (the int-spec
+    inserts its own price row), with fixed `validFrom = 2026-01-01T00:00Z` so
+    re-runs hit the same row. Prices: mock-small 0.0005/0.0015, mock-large
+    0.003/0.015 USD per 1k (input/output).
+  - `dev:billing:*` scripts use `node -r dotenv/config` with `DOTENV_CONFIG_PATH`
+    (dotenv is already a dependency; no `dotenv-cli`). `prisma migrate deploy`
+    does not create the DB, so the README keeps a `createdb` step. The README's
+    old "Manual testing with the mock" section (random `ENCRYPTION_KEY`, the cause
+    of 2a's stranded tenant) was replaced by "Billing dev environment".
+  - Acceptance 4 ("HTTP 429 through StreamService and the controller") is a unit
+    spec (`gateway/stream-provider-errors.spec.ts`): each real adapter with its
+    SDK mocked, the real `StreamService` and the real `GatewayController`, with a
+    stand-in for `GatewayService.completeStream` (same adapter → proxy wiring).
+    Real adapters can't run in integration tests without paid keys.
+  - Integration: `fail_before` tests (stream and non-stream) now also assert
+    `costUsd = 0`. No other int changes were needed.
+  - Manual check: `llmgateway_billing_dev` dropped and recreated, then README
+    steps only (no manual DB edits); slice 1/2a dev tenants are gone.
