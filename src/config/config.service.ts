@@ -43,4 +43,12 @@ export class AppConfigService {
   getAdminSecret(): string {
     return this.config.getOrThrow<string>('ADMIN_SECRET');
   }
+
+  /** True only outside production (enforced by the Joi schema). */
+  isMockProviderEnabled(): boolean {
+    // Joi converts 'true' to a boolean; accept the raw string as well so the
+    // result does not depend on which source ConfigService resolves first.
+    const value = this.config.get<boolean | string>('MOCK_PROVIDER_ENABLED');
+    return value === true || value === 'true';
+  }
 }

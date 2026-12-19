@@ -191,4 +191,52 @@ describe('configValidationSchema', () => {
       expect(error).toBeDefined();
     });
   });
+
+  // -------------------------------------------------------------------------
+  // MOCK_PROVIDER_ENABLED
+  // -------------------------------------------------------------------------
+
+  describe('MOCK_PROVIDER_ENABLED', () => {
+    it('defaults to false when omitted', () => {
+      const { value, error } = validate();
+      expect(error).toBeUndefined();
+      expect(value['MOCK_PROVIDER_ENABLED']).toBe(false);
+    });
+
+    it.each(['development', 'test'])(
+      'accepts "true" when NODE_ENV=%s and converts it to a boolean',
+      (nodeEnv) => {
+        const { value, error } = validate({
+          NODE_ENV: nodeEnv,
+          MOCK_PROVIDER_ENABLED: 'true',
+        });
+        expect(error).toBeUndefined();
+        expect(value['MOCK_PROVIDER_ENABLED']).toBe(true);
+      },
+    );
+
+    it('fails when true while NODE_ENV=production', () => {
+      const { error } = validate({
+        NODE_ENV: 'production',
+        MOCK_PROVIDER_ENABLED: 'true',
+      });
+      expect(error).toBeDefined();
+      expect(error?.message).toMatch(
+        /MOCK_PROVIDER_ENABLED must not be true when NODE_ENV=production/,
+      );
+    });
+
+    it('accepts false while NODE_ENV=production', () => {
+      const { error } = validate({
+        NODE_ENV: 'production',
+        MOCK_PROVIDER_ENABLED: 'false',
+      });
+      expect(error).toBeUndefined();
+    });
+
+    it('rejects a non-boolean value', () => {
+      const { error } = validate({ MOCK_PROVIDER_ENABLED: 'maybe' });
+      expect(error).toBeDefined();
+    });
+  });
 });

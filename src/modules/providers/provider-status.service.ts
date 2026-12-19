@@ -90,6 +90,11 @@ export class ProviderStatusService {
     config: ProviderConfig,
     encKey: Buffer,
   ): Promise<ProviderStatus> {
+    // The mock provider is offline by design: no decrypt, no network probe.
+    if (config.provider === 'mock') {
+      return { provider: 'mock', status: 'active', latencyMs: 0 };
+    }
+
     const apiKey = decrypt(config.apiKeyEncrypted, config.apiKeyIv, encKey);
     const start = Date.now();
 

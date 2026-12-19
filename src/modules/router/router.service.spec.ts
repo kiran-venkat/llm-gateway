@@ -209,6 +209,15 @@ describe('RouterService', () => {
     expect(result.provider).toBe('gemini');
   });
 
+  it.each(['mock-small', 'mock-large'])(
+    "prefix '%s' → provider 'mock'",
+    async (model) => {
+      const result = await service.resolve(makeRequest(model), 'tenant-1');
+      expect(result.provider).toBe('mock');
+      expect(result.model).toBe(model);
+    },
+  );
+
   // ── Step 5: fallback to active provider configs ──────────────────────────
 
   it('falls back to first active provider config when no model matches', async () => {

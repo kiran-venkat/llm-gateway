@@ -34,4 +34,16 @@ export const configValidationSchema = Joi.object({
     }),
 
   ADMIN_SECRET: Joi.string().min(8).required(),
+
+  // Free, offline `mock` LLM provider for tests and demos. Must never be
+  // enabled in production: startup fails if it is.
+  MOCK_PROVIDER_ENABLED: Joi.boolean()
+    .default(false)
+    .when('NODE_ENV', {
+      is: 'production',
+      then: Joi.boolean().invalid(true).messages({
+        'any.invalid':
+          'MOCK_PROVIDER_ENABLED must not be true when NODE_ENV=production',
+      }),
+    }),
 });

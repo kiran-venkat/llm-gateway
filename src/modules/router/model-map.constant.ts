@@ -37,4 +37,6 @@ export const MODEL_PREFIX_MAP: Array<{ prefix: string; provider: string }> = [
   { prefix: 'o1', provider: 'openai' },
   { prefix: 'claude-', provider: 'anthropic' },
   { prefix: 'gemini-', provider: 'gemini' },
+  // Offline test/demo provider; only registered when MOCK_PROVIDER_ENABLED=true.
+  { prefix: 'mock-', provider: 'mock' },
 ];
