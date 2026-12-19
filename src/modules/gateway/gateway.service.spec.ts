@@ -4,7 +4,11 @@ import { GatewayService } from './gateway.service';
 import { RouterService } from '../router/router.service';
 import { AdapterRegistry } from '../providers/registry/adapter.registry';
 import { ProviderConfigsRepository } from '../providers/provider-configs.repository';
-import { StreamService } from '../stream/stream.service';
+import {
+  ProxyOptions,
+  StreamOutcome,
+  StreamService,
+} from '../stream/stream.service';
 import { CostCalculatorService } from '../usage/cost-calculator.service';
 import { AuthContext } from '../../common/interfaces/auth-context.interface';
 import { GatewayError } from '../../common/dto/gateway-error.dto';
@@ -58,6 +62,27 @@ const mockProviderResponse = {
   finishReason: 'stop' as const,
 };
 
+function makeOutcome(overrides: Partial<StreamOutcome> = {}): StreamOutcome {
+  return {
+    outcome: 'success',
+    usage: { promptTokens: 12, completionTokens: 2 },
+    usageSource: 'provider',
+    content: 'Hello world',
+    chunkCount: 2,
+    firstChunkMs: 50,
+    totalMs: 300,
+    ...overrides,
+  };
+}
+
+const UNAVAILABLE: GatewayError = {
+  code: 'provider_unavailable',
+  message: 'down',
+  provider: 'anthropic',
+  retryable: false,
+  statusCode: 503,
+};
+
 const mockDecision = {
   provider: 'anthropic',
   model: 'claude-haiku-4-5-20251001',
@@ -76,7 +101,11 @@ describe('GatewayService', () => {
   >;
   let mockStreamService: jest.Mocked<Pick<StreamService, 'proxy'>>;
   let mockUsageQueue: jest.Mocked<Pick<Queue, 'add'>>;
-  let mockAdapter: { complete: jest.Mock; completeStream: jest.Mock };
+  let mockAdapter: {
+    complete: jest.Mock;
+    completeStream: jest.Mock;
+    estimateTokens: jest.Mock;
+  };
 
   beforeEach(() => {
     mockAdapter = {
@@ -84,6 +113,7 @@ describe('GatewayService', () => {
       completeStream: jest
         .fn()
         .mockReturnValue(makeStreamChunks(['Hello', ' world'])),
+      estimateTokens: jest.fn().mockReturnValue(3),
     };
 
     mockRouterService = { resolve: jest.fn().mockResolvedValue(mockDecision) };
@@ -95,12 +125,7 @@ describe('GatewayService', () => {
 
     mockStreamService = {
       proxy: jest.fn().mockImplementation(async (opts) => {
-        opts.onComplete({
-          content: 'Hello world',
-          chunkCount: 2,
-          firstChunkMs: 50,
-          totalMs: 300,
-        });
+        opts.onComplete(makeOutcome());
       }),
     };
 
@@ -310,6 +335,7 @@ describe('GatewayService', () => {
         stream: true,
       }),
       'sk-test-key',
+      expect.any(AbortSignal),
     );
     expect(mockAdapter.complete).not.toHaveBeenCalled();
   });
@@ -371,5 +397,237 @@ describe('GatewayService', () => {
       }),
       expect.objectContaining({ attempts: 3 }),
     );
+  });
+
+  // ── Metering: exactly one usage job per gateway request ─────────────────
+
+  /** Let the fire-and-forget queue.add() promise settle. */
+  const flush = () => new Promise(setImmediate);
+
+  function usageJobs(): Array<Record<string, unknown>> {
+    return mockUsageQueue.add.mock.calls
+      .filter(([name]) => name === 'track-usage')
+      .map(([, data]) => data as unknown as Record<string, unknown>);
+  }
+
+  describe('non-stream metering', () => {
+    it('success → one job with provider tokens and status success', async () => {
+      await service.complete(makeDto(), makeCtx(), REQ_ID);
+      await flush();
+
+      expect(usageJobs()).toHaveLength(1);
+      expect(usageJobs()[0]).toMatchObject({
+        status: 'success',
+        promptTokens: 10,
+        completionTokens: 5,
+        stream: false,
+      });
+    });
+
+    it('provider error → one error job (estimate, 0 completion), error rethrown unchanged', async () => {
+      mockAdapter.complete.mockRejectedValue(UNAVAILABLE);
+
+      await expect(service.complete(makeDto(), makeCtx(), REQ_ID)).rejects.toBe(
+        UNAVAILABLE,
+      );
+      await flush();
+
+      expect(usageJobs()).toHaveLength(1);
+      expect(usageJobs()[0]).toMatchObject({
+        requestId: REQ_ID,
+        status: 'error',
+        errorCode: 'provider_unavailable',
+        promptTokens: 3,
+        completionTokens: 0,
+        costUsd: 0,
+        stream: false,
+        cacheHit: false,
+      });
+      expect(mockAdapter.estimateTokens).toHaveBeenCalledWith([
+        { role: 'user', content: 'Hello' },
+      ]);
+    });
+
+    it('a non-GatewayError failure is metered with errorCode unknown', async () => {
+      mockAdapter.complete.mockRejectedValue(new Error('boom'));
+
+      await expect(
+        service.complete(makeDto(), makeCtx(), REQ_ID),
+      ).rejects.toThrow('boom');
+      await flush();
+
+      expect(usageJobs()).toEqual([
+        expect.objectContaining({ status: 'error', errorCode: 'unknown' }),
+      ]);
+    });
+
+    describe('with the single retry', () => {
+      beforeEach(() => jest.useFakeTimers());
+      afterEach(() => jest.useRealTimers());
+
+      const retryable: GatewayError = { ...UNAVAILABLE, retryable: true };
+
+      it('retry then success → exactly one success job', async () => {
+        mockAdapter.complete
+          .mockRejectedValueOnce(retryable)
+          .mockResolvedValue(mockProviderResponse);
+
+        const promise = service.complete(makeDto(), makeCtx(), REQ_ID);
+        await jest.advanceTimersByTimeAsync(500);
+        await promise;
+        await jest.advanceTimersByTimeAsync(0);
+
+        expect(mockAdapter.complete).toHaveBeenCalledTimes(2);
+        expect(usageJobs()).toHaveLength(1);
+        expect(usageJobs()[0]).toMatchObject({ status: 'success' });
+      });
+
+      it('retry then failure → exactly one error job', async () => {
+        mockAdapter.complete.mockRejectedValue(retryable);
+
+        const caught = service
+          .complete(makeDto(), makeCtx(), REQ_ID)
+          .catch((e: unknown) => e);
+        await jest.advanceTimersByTimeAsync(500);
+        await expect(caught).resolves.toBe(retryable);
+        await jest.advanceTimersByTimeAsync(0);
+
+        expect(mockAdapter.complete).toHaveBeenCalledTimes(2);
+        expect(usageJobs()).toHaveLength(1);
+        expect(usageJobs()[0]).toMatchObject({ status: 'error' });
+      });
+    });
+  });
+
+  describe('stream metering', () => {
+    function proxyWith(outcome: StreamOutcome, rethrow?: unknown): void {
+      mockStreamService.proxy.mockImplementation(async (opts: ProxyOptions) => {
+        opts.onComplete(outcome);
+        if (rethrow !== undefined) throw rethrow;
+      });
+    }
+
+    async function runStream(): Promise<unknown> {
+      const res = makeMockRes();
+      try {
+        await service.completeStream(
+          makeDto({ stream: true }),
+          makeCtx(),
+          res as unknown as Response,
+          REQ_ID,
+        );
+        return undefined;
+      } finally {
+        await flush();
+      }
+    }
+
+    it('passes the adapter the same AbortController signal it gives proxy()', async () => {
+      await runStream();
+
+      const signal = mockAdapter.completeStream.mock.calls[0][2] as AbortSignal;
+      const opts = mockStreamService.proxy.mock.calls[0][0];
+      expect(opts.abortController?.signal).toBe(signal);
+      expect(opts.estimatedPromptTokens).toBe(3);
+    });
+
+    it.each([
+      ['success', 'success'],
+      ['error_midstream', 'error_midstream'],
+      ['client_disconnected', 'client_disconnected'],
+    ] as const)(
+      'outcome %s → one job with status %s and the outcome tokens',
+      async (kind, status) => {
+        proxyWith(
+          makeOutcome({
+            outcome: kind,
+            usage: { promptTokens: 9, completionTokens: 4 },
+            usageSource: kind === 'success' ? 'provider' : 'estimated',
+            ...(kind === 'error_midstream' && { error: UNAVAILABLE }),
+          }),
+        );
+
+        await runStream();
+
+        expect(usageJobs()).toHaveLength(1);
+        expect(usageJobs()[0]).toMatchObject({
+          status,
+          promptTokens: 9,
+          completionTokens: 4,
+          costUsd: 0,
+          stream: true,
+          latencyMs: 300,
+          ttfbMs: 50,
+        });
+        if (kind === 'error_midstream') {
+          expect(usageJobs()[0].errorCode).toBe('provider_unavailable');
+        } else {
+          expect(usageJobs()[0].errorCode).toBeUndefined();
+        }
+      },
+    );
+
+    it('error before output → one error job, error rethrown', async () => {
+      proxyWith(
+        makeOutcome({
+          outcome: 'error_before_output',
+          usage: { promptTokens: 3, completionTokens: 0 },
+          usageSource: 'estimated',
+          content: '',
+          chunkCount: 0,
+          error: UNAVAILABLE,
+        }),
+        UNAVAILABLE,
+      );
+
+      await expect(runStream()).rejects.toBe(UNAVAILABLE);
+
+      expect(usageJobs()).toHaveLength(1);
+      expect(usageJobs()[0]).toMatchObject({
+        status: 'error',
+        errorCode: 'provider_unavailable',
+        promptTokens: 3,
+        completionTokens: 0,
+        stream: true,
+      });
+    });
+
+    it('caches only successful streams', async () => {
+      const cacheQueue = { add: jest.fn().mockResolvedValue(undefined) };
+      const svc = new GatewayService(
+        mockRouterService as unknown as RouterService,
+        mockRegistry as unknown as AdapterRegistry,
+        mockConfigsRepo as unknown as ProviderConfigsRepository,
+        mockStreamService as unknown as StreamService,
+        mockUsageQueue as unknown as Queue,
+        cacheQueue as unknown as Queue,
+        {} as CostCalculatorService,
+      );
+      const run = (outcome: StreamOutcome) => {
+        proxyWith(outcome);
+        return svc.completeStream(
+          makeDto({ stream: true }),
+          makeCtx(),
+          makeMockRes() as unknown as Response,
+          REQ_ID,
+          undefined,
+          undefined,
+          undefined,
+          'cache-key',
+        );
+      };
+
+      await run(makeOutcome({ outcome: 'client_disconnected' }));
+      await run(makeOutcome({ outcome: 'error_midstream' }));
+      await flush();
+      expect(cacheQueue.add).not.toHaveBeenCalled();
+
+      await run(makeOutcome());
+      await flush();
+      expect(cacheQueue.add).toHaveBeenCalledWith(
+        'cache-response',
+        expect.objectContaining({ promptTokens: 12, completionTokens: 2 }),
+      );
+    });
   });
 });

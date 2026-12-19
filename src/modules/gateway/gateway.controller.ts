@@ -145,6 +145,14 @@ export class GatewayController {
           xUserLabel,
         );
       } catch (err: unknown) {
+        // StreamService defers flushHeaders() until the first chunk, so a
+        // provider failure before any output arrives here with nothing sent
+        // and becomes a real HTTP error. Once headers are out, the status
+        // cannot change; StreamService handles those errors in-band.
+        if (res!.headersSent) {
+          this.logger.error('Stream error after headers were sent', err);
+          return;
+        }
         handleError(err, this.logger);
       }
       return;

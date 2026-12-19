@@ -12,11 +12,31 @@ import { RoutingDecision } from '../../common/interfaces/routing-decision.interf
 import { RouterService, RouterRequest } from '../router/router.service';
 import { AdapterRegistry } from '../providers/registry/adapter.registry';
 import { ProviderConfigsRepository } from '../providers/provider-configs.repository';
-import { StreamService } from '../stream/stream.service';
+import {
+  StreamOutcome,
+  StreamOutcomeKind,
+  StreamService,
+} from '../stream/stream.service';
 import { ChatCompletionRequestDto } from './dto/chat-completion-request.dto';
 import { CacheJobData } from '../usage/jobs/cache.job';
 import { UsageJobData } from '../usage/jobs/usage.job';
 import { CostCalculatorService } from '../usage/cost-calculator.service';
+
+/** requests.status for each way a stream can end. */
+export const STREAM_OUTCOME_STATUS: Record<
+  StreamOutcomeKind,
+  UsageJobData['status']
+> = {
+  success: 'success',
+  error_before_output: 'error',
+  error_midstream: 'error_midstream',
+  client_disconnected: 'client_disconnected',
+};
+
+/** errorCode for a usage row: the GatewayError code, else 'unknown'. */
+function errorCodeOf(err: unknown): string {
+  return isGatewayError(err) ? err.code : 'unknown';
+}
 
 export interface GatewayCompleteResult {
   response: GatewayResponse;
@@ -151,10 +171,36 @@ export class GatewayService {
       decision.model,
       false,
     );
-    const response = await this.callWithRetry(
-      () => adapter.complete(gatewayRequest, apiKey),
-      requestId,
-    );
+    let response: GatewayResponse;
+    try {
+      response = await this.callWithRetry(
+        () => adapter.complete(gatewayRequest, apiKey),
+        requestId,
+      );
+    } catch (err: unknown) {
+      // Meter the failed call (one job even if callWithRetry tried twice),
+      // then rethrow unchanged so the controller maps it to an HTTP error.
+      this.enqueueUsageJob({
+        requestId,
+        tenantId: ctx.tenantId,
+        apiKeyId: ctx.apiKeyId,
+        provider: decision.provider,
+        model: decision.model,
+        requestedModel: dto.model,
+        status: 'error',
+        cacheHit: false,
+        promptTokens: adapter.estimateTokens(gatewayRequest.messages),
+        completionTokens: 0,
+        costUsd: 0, // recalculated by UsageJob from the prompt estimate
+        latencyMs: Date.now() - startMs,
+        stream: false,
+        errorCode: errorCodeOf(err),
+        createdAt: new Date().toISOString(),
+        sessionId: sessionId ?? randomUUID(),
+        userLabel,
+      });
+      throw err;
+    }
     const durationMs = Date.now() - startMs;
 
     // Calculate cost on the hot path so it's available for response headers.
@@ -218,8 +264,10 @@ export class GatewayService {
    * Streaming path — resolves provider, delegates to StreamService.proxy().
    * Does NOT return a value; response is ended inside proxy().
    *
-   * Token counts are unavailable until the stream completes, so costUsd is
-   * set to 0 in the job payload and the UsageJob recalculates it.
+   * Every outcome is metered exactly once from proxy()'s onComplete,
+   * including a provider failure before the first chunk (proxy() then
+   * rethrows so the controller can send a real HTTP error). Cost is left at
+   * 0 for the UsageJob to calculate from the token counts.
    */
   async completeStream(
     dto: ChatCompletionRequestDto,
@@ -254,14 +302,23 @@ export class GatewayService {
       decision.model,
       true,
     );
-    const chunks = adapter.completeStream(gatewayRequest, apiKey);
+    // Aborted by StreamService when the client disconnects.
+    const abortController = new AbortController();
+    const chunks = adapter.completeStream(
+      gatewayRequest,
+      apiKey,
+      abortController.signal,
+    );
 
     await this.streamService.proxy({
       chunks,
       response,
       requestId,
-      onComplete: (result) => {
+      abortController,
+      estimatedPromptTokens: adapter.estimateTokens(gatewayRequest.messages),
+      onComplete: (outcome: StreamOutcome) => {
         // onComplete is synchronous — cost is calculated by UsageJob (costUsd=0 triggers it)
+        const status = STREAM_OUTCOME_STATUS[outcome.outcome];
         this.enqueueUsageJob({
           requestId,
           tenantId: ctx.tenantId,
@@ -269,29 +326,42 @@ export class GatewayService {
           provider: decision.provider,
           model: decision.model,
           requestedModel: dto.model,
-          status: 'success',
+          status,
           cacheHit: false,
-          promptTokens: 0,
-          completionTokens: result.chunkCount,
+          promptTokens: outcome.usage.promptTokens,
+          completionTokens: outcome.usage.completionTokens,
           costUsd: 0, // recalculated by UsageJob step 1
-          latencyMs: result.totalMs,
-          ttfbMs: result.firstChunkMs,
+          latencyMs: outcome.totalMs,
+          ttfbMs: outcome.firstChunkMs,
           stream: true,
+          ...(outcome.error !== undefined && {
+            errorCode: errorCodeOf(outcome.error),
+          }),
           createdAt: new Date().toISOString(),
           sessionId: sessionId ?? randomUUID(),
           userLabel,
         });
 
-        // stream:true bypasses the interceptor so cacheKey is typically undefined
-        if (cacheKey) {
+        if (outcome.outcome !== 'success') {
+          this.logger.warn('Stream ended without success', {
+            requestId,
+            outcome: outcome.outcome,
+            usageSource: outcome.usageSource,
+            chunkCount: outcome.chunkCount,
+          });
+        }
+
+        // stream:true bypasses the interceptor so cacheKey is typically
+        // undefined. Never cache a partial (failed or abandoned) stream.
+        if (cacheKey && outcome.outcome === 'success') {
           this.enqueueCacheJob({
             cacheKey,
             tenantId: ctx.tenantId,
             provider: decision.provider,
             model: decision.model,
-            content: result.content,
-            promptTokens: 0,
-            completionTokens: result.chunkCount,
+            content: outcome.content,
+            promptTokens: outcome.usage.promptTokens,
+            completionTokens: outcome.usage.completionTokens,
             ttlSeconds: 3600,
           });
         }
