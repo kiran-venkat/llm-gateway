@@ -27,7 +27,7 @@ import { AuthContext } from '../../common/interfaces/auth-context.interface';
 import { RateLimitResult } from '../../common/interfaces/rate-limit-result.interface';
 import { GatewayError } from '../../common/dto/gateway-error.dto';
 import { ProviderNotFoundError } from '../providers/registry/adapter.registry';
-import { GatewayService } from './gateway.service';
+import { GatewayService, RequestIds } from './gateway.service';
 import { ChatCompletionRequestDto } from './dto/chat-completion-request.dto';
 import { ChatCompletionResponseDto } from './dto/chat-completion-response.dto';
 import { CacheInterceptor } from '../cache/cache.interceptor';
@@ -90,8 +90,10 @@ export class GatewayController {
    * POST /v1/chat/completions
    *
    * Uses @Res() without passthrough so we control the response for both paths.
-   * RequestIdMiddleware has already stamped req.requestId and X-Request-Id
-   * on the response before this handler runs.
+   * RequestIdMiddleware has already stamped req.requestId / X-Request-Id and
+   * the server-generated req.usageEventId / X-Usage-Event-Id before this
+   * handler runs. GatewayService meters the call with usageEventId; the
+   * usage event is written only after the response has finished.
    * RateLimitGuard has already attached req.rateLimit (if a provider config
    * exists) which we echo as X-RateLimit-* headers on every successful response.
    */
@@ -124,7 +126,11 @@ export class GatewayController {
     @Headers('x-user-id') xUserLabel?: string,
     @Res() res?: Response,
   ): Promise<void> {
-    const requestId = req.requestId;
+    const ids: RequestIds = {
+      requestId: req.requestId,
+      usageEventId: req.usageEventId,
+      clientRequestId: req.clientRequestId,
+    };
 
     // ── Streaming path ───────────────────────────────────────────────────────
     if (dto.stream) {
@@ -136,7 +142,7 @@ export class GatewayController {
           dto,
           ctx,
           res!,
-          requestId,
+          ids,
           xProvider,
           xTag,
           req.routingDecision,
@@ -164,7 +170,8 @@ export class GatewayController {
       result = await this.gatewayService.complete(
         dto,
         ctx,
-        requestId,
+        res!,
+        ids,
         xProvider,
         xTag,
         req.routingDecision,

@@ -21,6 +21,16 @@ import { ChatCompletionRequestDto } from './dto/chat-completion-request.dto';
 import { CacheJobData } from '../usage/jobs/cache.job';
 import { UsageJobData } from '../usage/jobs/usage.job';
 import { CostCalculatorService } from '../usage/cost-calculator.service';
+import { UsageRecorder } from '../billing/metering/usage-recorder.service';
+import {
+  buildUsageEvent,
+  MeteredTokens,
+  preOutputFailureTokens,
+  STREAM_OUTCOME_TO_USAGE_OUTCOME,
+  streamTokens,
+  toUsdMicros,
+} from '../billing/metering/usage-event.mapping';
+import { UsageOutcome } from '../billing/metering/usage-event.types';
 
 /** requests.status for each way a stream can end. */
 export const STREAM_OUTCOME_STATUS: Record<
@@ -41,9 +51,29 @@ function errorCodeOf(err: unknown): string {
 export interface GatewayCompleteResult {
   response: GatewayResponse;
   decision: RoutingDecision;
-  requestId: string;
+  usageEventId: string;
   durationMs: number;
   costUsd: number;
+}
+
+/** The ids RequestIdMiddleware stamped on the request. */
+export interface RequestIds {
+  /** X-Request-Id as echoed (client's or generated): logs and SSE chunk ids. */
+  requestId: string;
+  /** Server-generated: requests.id and usage_events.id. */
+  usageEventId: string;
+  /** The client's own X-Request-Id, if it sent one. Stored, never trusted. */
+  clientRequestId?: string;
+}
+
+/** What every usage event of one gateway call shares. */
+interface MeterContext {
+  res: Response;
+  ids: RequestIds;
+  ctx: AuthContext;
+  requestedModel: string;
+  stream: boolean;
+  occurredAt: Date;
 }
 
 @Injectable()
@@ -58,18 +88,26 @@ export class GatewayService {
     @InjectQueue('usage') private readonly usageQueue: Queue,
     @InjectQueue('cache') private readonly cacheQueue: Queue,
     private readonly costCalculator: CostCalculatorService,
+    private readonly usageRecorder: UsageRecorder,
   ) {}
 
+  /**
+   * Routing, provider key and adapter lookup. A failure here (routing error,
+   * no provider configured, decrypt failure, unknown provider) happens after
+   * auth but before any provider call: it is metered as
+   * provider_error_before_output with 0 tokens, then rethrown.
+   */
   private async resolveAdapter(
     dto: ChatCompletionRequestDto,
     ctx: AuthContext,
+    meter: MeterContext,
     xProvider?: string,
     xTag?: string,
     precomputedDecision?: RoutingDecision,
   ) {
-    const decision =
-      precomputedDecision ??
-      (await this.routerService.resolve(
+    let decision = precomputedDecision;
+    try {
+      decision ??= await this.routerService.resolve(
         {
           model: dto.model,
           messages: dto.messages,
@@ -81,13 +119,84 @@ export class GatewayService {
           xTag,
         } satisfies RouterRequest,
         ctx.tenantId,
-      ));
-    const apiKey = await this.providerConfigsRepo.getDecryptedApiKey(
-      ctx.tenantId,
-      decision.provider,
-    );
-    const adapter = this.adapterRegistry.get(decision.provider);
-    return { decision, apiKey, adapter };
+      );
+      const apiKey = await this.providerConfigsRepo.getDecryptedApiKey(
+        ctx.tenantId,
+        decision.provider,
+      );
+      const adapter = this.adapterRegistry.get(decision.provider);
+      return { decision, apiKey, adapter };
+    } catch (err: unknown) {
+      this.recordUsageEvent(
+        meter,
+        {
+          provider: decision?.provider ?? 'unknown',
+          model: decision?.model ?? dto.model,
+        },
+        'provider_error_before_output',
+        preOutputFailureTokens(0),
+        0,
+      );
+      throw err;
+    }
+  }
+
+  /**
+   * Hand one usage event to UsageRecorder, which writes it after the
+   * response has finished. Never throws, never delays the response.
+   */
+  private recordUsageEvent(
+    meter: MeterContext,
+    route: { provider: string; model: string },
+    outcome: UsageOutcome,
+    tokens: MeteredTokens,
+    providerCostUsdMicros: number,
+  ): void {
+    try {
+      this.usageRecorder.recordAfterResponse(
+        meter.res,
+        buildUsageEvent({
+          id: meter.ids.usageEventId,
+          tenantId: meter.ctx.tenantId,
+          apiKeyId: meter.ctx.apiKeyId,
+          clientRequestId: meter.ids.clientRequestId,
+          provider: route.provider,
+          model: route.model,
+          requestedModel: meter.requestedModel,
+          stream: meter.stream,
+          cacheHit: false,
+          outcome,
+          ...tokens,
+          occurredAt: meter.occurredAt,
+          providerCostUsdMicros,
+        }),
+      );
+    } catch (err: unknown) {
+      this.logger.error('Failed to schedule usage event', {
+        usageEventId: meter.ids.usageEventId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  /** COGS of a finished stream; 0 for pre-output failures or no price. */
+  private async streamCostMicros(
+    route: { provider: string; model: string },
+    outcome: StreamOutcome,
+  ): Promise<number> {
+    if (outcome.outcome === 'error_before_output') return 0;
+    try {
+      return toUsdMicros(
+        await this.costCalculator.calculateCost(
+          route.provider,
+          route.model,
+          outcome.usage.promptTokens,
+          outcome.usage.completionTokens,
+        ),
+      );
+    } catch {
+      return 0;
+    }
   }
 
   private buildGatewayRequest(
@@ -145,10 +254,15 @@ export class GatewayService {
       );
   }
 
+  /**
+   * Non-streaming path. The caller sends the response; the usage event is
+   * written once `res` has finished (see UsageRecorder.recordAfterResponse).
+   */
   async complete(
     dto: ChatCompletionRequestDto,
     ctx: AuthContext,
-    requestId: string,
+    res: Response,
+    ids: RequestIds,
     xProvider?: string,
     xTag?: string,
     precomputedDecision?: RoutingDecision,
@@ -157,10 +271,20 @@ export class GatewayService {
     userLabel?: string,
   ): Promise<GatewayCompleteResult> {
     const startMs = Date.now();
+    const requestId = ids.requestId;
+    const meter: MeterContext = {
+      res,
+      ids,
+      ctx,
+      requestedModel: dto.model,
+      stream: false,
+      occurredAt: new Date(startMs),
+    };
 
     const { decision, apiKey, adapter } = await this.resolveAdapter(
       dto,
       ctx,
+      meter,
       xProvider,
       xTag,
       precomputedDecision,
@@ -178,10 +302,21 @@ export class GatewayService {
         requestId,
       );
     } catch (err: unknown) {
-      // Meter the failed call (one job even if callWithRetry tried twice),
-      // then rethrow unchanged so the controller maps it to an HTTP error.
+      // Meter the failed call (one job and one event even if callWithRetry
+      // tried twice), then rethrow so the controller maps it to an HTTP error.
+      const estimatedPromptTokens = adapter.estimateTokens(
+        gatewayRequest.messages,
+      );
+      this.recordUsageEvent(
+        meter,
+        decision,
+        'provider_error_before_output',
+        preOutputFailureTokens(estimatedPromptTokens),
+        0,
+      );
       this.enqueueUsageJob({
-        requestId,
+        usageEventId: ids.usageEventId,
+        clientRequestId: ids.clientRequestId,
         tenantId: ctx.tenantId,
         apiKeyId: ctx.apiKeyId,
         provider: decision.provider,
@@ -189,7 +324,7 @@ export class GatewayService {
         requestedModel: dto.model,
         status: 'error',
         cacheHit: false,
-        promptTokens: adapter.estimateTokens(gatewayRequest.messages),
+        promptTokens: estimatedPromptTokens,
         completionTokens: 0,
         costUsd: 0, // recalculated by UsageJob from the prompt estimate
         latencyMs: Date.now() - startMs,
@@ -213,8 +348,21 @@ export class GatewayService {
       response.completionTokens,
     );
 
+    this.recordUsageEvent(
+      meter,
+      decision,
+      'success',
+      {
+        promptTokens: response.promptTokens,
+        completionTokens: response.completionTokens,
+        usageSource: 'provider',
+      },
+      toUsdMicros(costUsd),
+    );
+
     this.enqueueUsageJob({
-      requestId,
+      usageEventId: ids.usageEventId,
+      clientRequestId: ids.clientRequestId,
       tenantId: ctx.tenantId,
       apiKeyId: ctx.apiKeyId,
       provider: decision.provider,
@@ -234,6 +382,7 @@ export class GatewayService {
 
     this.logger.log('Request completed', {
       requestId,
+      usageEventId: ids.usageEventId,
       tenantId: ctx.tenantId,
       provider: decision.provider,
       model: decision.model,
@@ -257,7 +406,13 @@ export class GatewayService {
       });
     }
 
-    return { response, decision, requestId, durationMs, costUsd };
+    return {
+      response,
+      decision,
+      usageEventId: ids.usageEventId,
+      durationMs,
+      costUsd,
+    };
   }
 
   /**
@@ -273,7 +428,7 @@ export class GatewayService {
     dto: ChatCompletionRequestDto,
     ctx: AuthContext,
     response: Response,
-    requestId: string,
+    ids: RequestIds,
     xProvider?: string,
     xTag?: string,
     precomputedDecision?: RoutingDecision,
@@ -281,9 +436,19 @@ export class GatewayService {
     sessionId?: string,
     userLabel?: string,
   ): Promise<void> {
+    const requestId = ids.requestId;
+    const meter: MeterContext = {
+      res: response,
+      ids,
+      ctx,
+      requestedModel: dto.model,
+      stream: true,
+      occurredAt: new Date(),
+    };
     const { decision, apiKey, adapter } = await this.resolveAdapter(
       dto,
       ctx,
+      meter,
       xProvider,
       xTag,
       precomputedDecision,
@@ -317,10 +482,23 @@ export class GatewayService {
       abortController,
       estimatedPromptTokens: adapter.estimateTokens(gatewayRequest.messages),
       onComplete: (outcome: StreamOutcome) => {
+        // Billing event: written after the response has finished (for
+        // error_before_output, after the controller's error response).
+        void this.streamCostMicros(decision, outcome).then((costMicros) =>
+          this.recordUsageEvent(
+            meter,
+            decision,
+            STREAM_OUTCOME_TO_USAGE_OUTCOME[outcome.outcome],
+            streamTokens(outcome),
+            costMicros,
+          ),
+        );
+
         // onComplete is synchronous — cost is calculated by UsageJob (costUsd=0 triggers it)
         const status = STREAM_OUTCOME_STATUS[outcome.outcome];
         this.enqueueUsageJob({
-          requestId,
+          usageEventId: ids.usageEventId,
+          clientRequestId: ids.clientRequestId,
           tenantId: ctx.tenantId,
           apiKeyId: ctx.apiKeyId,
           provider: decision.provider,
@@ -345,6 +523,7 @@ export class GatewayService {
         if (outcome.outcome !== 'success') {
           this.logger.warn('Stream ended without success', {
             requestId,
+            usageEventId: ids.usageEventId,
             outcome: outcome.outcome,
             usageSource: outcome.usageSource,
             chunkCount: outcome.chunkCount,
