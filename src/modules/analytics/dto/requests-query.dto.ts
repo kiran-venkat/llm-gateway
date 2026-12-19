@@ -10,6 +10,16 @@ import {
 } from 'class-validator';
 import { ApiProperty } from '@nestjs/swagger';
 
+/** Every value UsageJob writes to requests.status. */
+export const REQUEST_STATUSES = [
+  'success',
+  'error',
+  'error_midstream',
+  'client_disconnected',
+  'cached',
+  'rate_limited',
+];
+
 export class RequestsQueryDto {
   @ApiProperty({ example: 1, required: false, default: 1, minimum: 1 })
   @IsOptional()
@@ -40,10 +50,10 @@ export class RequestsQueryDto {
   @ApiProperty({
     example: 'success',
     required: false,
-    enum: ['success', 'error', 'cached', 'rate_limited'],
+    enum: REQUEST_STATUSES,
   })
   @IsOptional()
-  @IsIn(['success', 'error', 'cached', 'rate_limited'])
+  @IsIn(REQUEST_STATUSES)
   status?: string;
 
   @ApiProperty({ example: '2026-03-01', required: false })
