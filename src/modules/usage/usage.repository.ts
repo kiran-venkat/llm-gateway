@@ -20,8 +20,10 @@ export class UsageRepository {
    * A replayed or retried job therefore changes nothing in requests,
    * request_spans or usage_daily. Returns true if the row was new.
    *
-   * Uses the pre-generated requestId as the PK so that the X-Request-Id
-   * response header and the DB record share the same identifier.
+   * The PK is the server-generated usageEventId (the X-Usage-Event-Id
+   * response header and the usage_events id), never the client's
+   * X-Request-Id, which is only stored in clientRequestId. A reused or
+   * malformed client id therefore can neither drop nor break metering.
    */
   async recordRequest(data: UsageJobData): Promise<boolean> {
     return this.prisma.$transaction(async (tx) => {
@@ -31,7 +33,7 @@ export class UsageRepository {
         {
           sessionId: data.sessionId,
           tenantId: data.tenantId,
-          requestId: data.requestId,
+          requestId: data.usageEventId,
           userLabel: data.userLabel,
         },
         tx,
@@ -51,15 +53,17 @@ export class UsageRepository {
         "id", "tenantId", "apiKeyId", "provider", "model", "requestedModel",
         "status", "cacheHit", "cacheType",
         "promptTokens", "completionTokens", "totalTokens", "costUsd",
-        "latencyMs", "ttfbMs", "stream", "errorCode", "createdAt"
+        "latencyMs", "ttfbMs", "stream", "errorCode", "createdAt",
+        "clientRequestId"
       ) VALUES (
-        ${data.requestId}::uuid, ${data.tenantId}::uuid, ${data.apiKeyId}::uuid,
+        ${data.usageEventId}::uuid, ${data.tenantId}::uuid, ${data.apiKeyId}::uuid,
         ${data.provider}, ${data.model}, ${data.requestedModel},
         ${data.status}, ${data.cacheHit}, ${data.cacheType ?? null},
         ${data.promptTokens}, ${data.completionTokens},
         ${data.promptTokens + data.completionTokens}, ${data.costUsd},
         ${data.latencyMs}, ${data.ttfbMs ?? null}, ${data.stream},
-        ${data.errorCode ?? null}, ${new Date(data.createdAt)}
+        ${data.errorCode ?? null}, ${new Date(data.createdAt)},
+        ${data.clientRequestId ?? null}
       )
       ON CONFLICT ("id") DO NOTHING
     `);

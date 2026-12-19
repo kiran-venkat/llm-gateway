@@ -38,6 +38,8 @@ function makeReq(overrides: Record<string, unknown> = {}): Request & {
   return {
     tenant: TENANT,
     requestId: 'req-001',
+    usageEventId: 'evt-001',
+    clientRequestId: 'req-001',
     headers: {},
     body: {
       model: 'claude-haiku-4-5-20251001',
@@ -103,16 +105,19 @@ describe('CacheInterceptor', () => {
   let cacheService: jest.Mocked<CacheService>;
   let routerService: jest.Mocked<RouterService>;
   let queue: ReturnType<typeof makeQueue>;
+  let recorder: { recordAfterResponse: jest.Mock };
   let interceptor: CacheInterceptor;
 
   beforeEach(() => {
     cacheService = makeCacheService();
     routerService = makeRouterService();
     queue = makeQueue();
+    recorder = { recordAfterResponse: jest.fn() };
     interceptor = new CacheInterceptor(
       cacheService,
       routerService,
       queue as never,
+      recorder as never,
     );
   });
 
@@ -170,6 +175,41 @@ describe('CacheInterceptor', () => {
         cacheService,
         routerService,
         queue as never,
+        recorder as never,
+      );
+    });
+
+    it('records one cache_hit usage event with the cached tokens, after the response', async () => {
+      const req = makeReq({ headers: { 'x-request-id': 'req-001' } });
+      const res = makeRes();
+
+      const obs$ = await interceptor.intercept(
+        makeContext(req, res),
+        makeNext(),
+      );
+      await firstValueFrom(obs$.pipe(toArray()), { defaultValue: [] });
+
+      expect(recorder.recordAfterResponse).toHaveBeenCalledTimes(1);
+      const [resArg, event] = recorder.recordAfterResponse.mock.calls[0];
+      expect(resArg).toBe(res);
+      expect(event).toMatchObject({
+        id: 'evt-001',
+        tenantId: 'tenant-aaa',
+        apiKeyId: 'key-1',
+        clientRequestId: 'req-001',
+        provider: 'anthropic',
+        model: 'claude-haiku-4-5-20251001',
+        stream: false,
+        cacheHit: true,
+        outcome: 'cache_hit',
+        promptTokens: 10,
+        completionTokens: 5,
+        usageSource: 'provider',
+        providerCostUsdMicros: 0,
+      });
+      // The response was sent before the event was handed over.
+      expect(res.json.mock.invocationCallOrder[0]).toBeLessThan(
+        recorder.recordAfterResponse.mock.invocationCallOrder[0],
       );
     });
 

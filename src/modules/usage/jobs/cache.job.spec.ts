@@ -185,6 +185,7 @@ describe('GatewayService cache enqueue', () => {
       usageQueue as never,
       cacheQueue as never,
       costCalculator,
+      { recordAfterResponse: jest.fn() } as never,
     );
 
     return { svc, cacheQueue, usageQueue };
@@ -196,7 +197,8 @@ describe('GatewayService cache enqueue', () => {
     await svc.complete(
       makeDto(),
       TENANT,
-      'req-1',
+      {} as never,
+      { requestId: 'req-1', usageEventId: 'evt-1' },
       undefined,
       undefined,
       DECISION,
@@ -223,7 +225,8 @@ describe('GatewayService cache enqueue', () => {
     await svc.complete(
       makeDto(),
       TENANT,
-      'req-1',
+      {} as never,
+      { requestId: 'req-1', usageEventId: 'evt-1' },
       undefined,
       undefined,
       DECISION,

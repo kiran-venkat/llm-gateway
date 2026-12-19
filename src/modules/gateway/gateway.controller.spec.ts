@@ -64,6 +64,8 @@ function makeMockRes(): jest.Mocked<
 function makeReq(rateLimit?: RateLimitResult) {
   return {
     requestId: 'req-test-001',
+    usageEventId: 'evt-test-001',
+    clientRequestId: 'req-test-001',
     rateLimit,
     tenant: makeCtx(),
   } as unknown as import('express').Request;
@@ -94,7 +96,7 @@ const mockDecision = {
 const COMPLETE_RESULT = {
   response: mockProviderResponse,
   decision: mockDecision,
-  requestId: 'req-test-001',
+  usageEventId: 'evt-test-001',
   durationMs: 123,
   costUsd: 0.00005,
 };

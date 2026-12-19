@@ -14,6 +14,11 @@ import { CacheService } from './cache.service';
 import { buildCacheKey } from './cache-key.util';
 import { RouterService, RouterRequest } from '../router/router.service';
 import { UsageJobData } from '../usage/jobs/usage.job';
+import { UsageRecorder } from '../billing/metering/usage-recorder.service';
+import {
+  buildUsageEvent,
+  cacheHitTokens,
+} from '../billing/metering/usage-event.mapping';
 
 @Injectable()
 export class CacheInterceptor implements NestInterceptor {
@@ -23,6 +28,7 @@ export class CacheInterceptor implements NestInterceptor {
     private readonly cacheService: CacheService,
     private readonly routerService: RouterService,
     @InjectQueue('usage') private readonly usageQueue: Queue,
+    private readonly usageRecorder: UsageRecorder,
   ) {}
 
   async intercept(
@@ -97,6 +103,7 @@ export class CacheInterceptor implements NestInterceptor {
 
     req['cacheKey'] = cacheKey;
 
+    const occurredAt = new Date();
     const cached = await this.cacheService.get(cacheKey);
 
     if (cached) {
@@ -124,7 +131,8 @@ export class CacheInterceptor implements NestInterceptor {
 
       // Fire-and-forget usage job
       const payload: UsageJobData = {
-        requestId: req.requestId,
+        usageEventId: req.usageEventId,
+        clientRequestId: req.clientRequestId,
         tenantId: tenant.tenantId,
         apiKeyId: tenant.apiKeyId,
         provider: cached.provider,
@@ -170,6 +178,32 @@ export class CacheInterceptor implements NestInterceptor {
           total_tokens: cached.promptTokens + cached.completionTokens,
         },
       });
+
+      // Billing event: a cache hit is metered (charged 0 in later slices),
+      // and written only after the response above has finished.
+      const tokens = cacheHitTokens(cached);
+      try {
+        this.usageRecorder.recordAfterResponse(
+          res,
+          buildUsageEvent({
+            id: req.usageEventId,
+            tenantId: tenant.tenantId,
+            apiKeyId: tenant.apiKeyId,
+            clientRequestId: req.clientRequestId,
+            provider: cached.provider,
+            model: cached.model,
+            requestedModel: body.model ?? cached.model,
+            stream: false,
+            cacheHit: true,
+            outcome: 'cache_hit',
+            ...tokens,
+            occurredAt,
+            providerCostUsdMicros: 0,
+          }),
+        );
+      } catch (err: unknown) {
+        this.logger.error('Failed to schedule cache-hit usage event', err);
+      }
 
       return of(null);
     }

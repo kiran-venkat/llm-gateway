@@ -12,7 +12,8 @@ import { PrismaService } from '../../../prisma/prisma.service';
 
 function makeJobData(overrides: Partial<UsageJobData> = {}): UsageJobData {
   return {
-    requestId: 'req-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+    usageEventId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+    clientRequestId: 'client-req-1',
     tenantId: 'tenant-11111111-2222-3333-4444-555555555555',
     apiKeyId: 'key-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
     provider: 'anthropic',
@@ -106,7 +107,7 @@ describe('UsageJob', () => {
     expect(usageRepo.recordRequest).toHaveBeenCalledTimes(1);
     expect(usageRepo.recordRequest).toHaveBeenCalledWith(
       expect.objectContaining<Partial<UsageJobData>>({
-        requestId: data.requestId,
+        usageEventId: data.usageEventId,
         tenantId: data.tenantId,
         provider: data.provider,
         model: data.model,
@@ -244,11 +245,11 @@ describe('UsageJob', () => {
 
     await expect(job.process(makeJob(data))).resolves.toBeUndefined();
 
-    // ZADD is keyed by requestId, so repeating it is harmless.
+    // ZADD is keyed by usageEventId, so repeating it is harmless.
     expect(mockRedis.zadd).toHaveBeenCalledWith(
       expect.any(String),
       data.latencyMs,
-      data.requestId,
+      data.usageEventId,
     );
     expect(budgetChecker.checkBudget).toHaveBeenCalledTimes(1);
   });
@@ -283,7 +284,7 @@ describe('UsageJob', () => {
     expect(mockRedis.zadd).toHaveBeenCalledWith(
       expectedKey,
       420,
-      data.requestId,
+      data.usageEventId,
     );
     expect(mockRedis.expire).toHaveBeenCalledWith(expectedKey, 48 * 60 * 60);
   });
@@ -377,7 +378,7 @@ describe('UsageRepository', () => {
       data: {
         sessionId: data.sessionId,
         tenantId: data.tenantId,
-        requestId: data.requestId,
+        requestId: data.usageEventId,
         userLabel: 'opaque-label',
         parentRequestId: null,
       },
@@ -393,10 +394,11 @@ describe('UsageRepository', () => {
     expect(tx.requestSpan.create).not.toHaveBeenCalled();
   });
 
-  it('the requests INSERT uses ON CONFLICT (id) DO NOTHING with the pre-generated id', async () => {
+  it('the requests INSERT uses ON CONFLICT (id) DO NOTHING with the server usageEventId', async () => {
     const { repo, tx } = await makeRepo(1);
     const data = makeJobData({
-      requestId: 'req-fixed-id-1234',
+      usageEventId: 'req-fixed-id-1234',
+      clientRequestId: 'not-a-uuid',
       promptTokens: 16,
       completionTokens: 6,
     });
@@ -407,6 +409,8 @@ describe('UsageRepository', () => {
     expect(sql).toMatch(/INSERT INTO requests/);
     expect(sql).toMatch(/ON CONFLICT \("id"\) DO NOTHING/);
     expect(values[0]).toBe('req-fixed-id-1234');
+    expect(sql).toMatch(/"clientRequestId"/);
+    expect(values[values.length - 1]).toBe('not-a-uuid');
     expect(values).toEqual(expect.arrayContaining([16, 6, 22]));
   });
 

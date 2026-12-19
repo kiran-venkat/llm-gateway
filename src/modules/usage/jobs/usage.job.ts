@@ -11,7 +11,10 @@ import {
 } from '../budget-checker.service';
 
 export interface UsageJobData {
-  requestId: string;
+  /** Server-generated id (RequestIdMiddleware): requests.id. */
+  usageEventId: string;
+  /** The client's X-Request-Id, if it sent one. Stored, trusted for nothing. */
+  clientRequestId?: string;
   tenantId: string;
   apiKeyId: string;
   provider: string;
@@ -103,24 +106,25 @@ export class UsageJob {
     const inserted = await this.usageRepo.recordRequest(data);
     if (!inserted) {
       this.logger.warn('Usage job replay: request already recorded', {
-        requestId: data.requestId,
+        usageEventId: data.usageEventId,
         tenantId: data.tenantId,
       });
     }
 
     // Step 3: Record latency sample in Redis sorted set for DailyCloseJob p95 computation.
-    // ZADD tenant:{id}:latency:{provider}:{model}:{YYYY-MM-DD} score=latencyMs member=requestId
+    // ZADD tenant:{id}:latency:{provider}:{model}:{YYYY-MM-DD} score=latencyMs member=usageEventId
     // Key TTL: 48 hours — DailyCloseJob deletes the key after processing.
     if (data.latencyMs !== undefined) {
       const date = new Date(data.createdAt).toISOString().split('T')[0];
       const latencyKey = `tenant:${data.tenantId}:latency:${data.provider}:${data.model}:${date}`;
-      await this.redis.zadd(latencyKey, data.latencyMs, data.requestId);
+      await this.redis.zadd(latencyKey, data.latencyMs, data.usageEventId);
       await this.redis.expire(latencyKey, 48 * 60 * 60);
     }
 
     // Step 4: Log completion
     this.logger.log('Usage tracked', {
-      requestId: data.requestId,
+      usageEventId: data.usageEventId,
+      clientRequestId: data.clientRequestId,
       tenantId: data.tenantId,
       provider: data.provider,
       model: data.model,
