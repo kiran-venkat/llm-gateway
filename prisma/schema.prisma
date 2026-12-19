@@ -7,8 +7,6 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
-
-
 model Tenant {
   id               String   @id @default(uuid()) @db.Uuid
   name             String   @db.VarChar(255)
@@ -25,6 +23,7 @@ model Tenant {
   requests        Request[]
   usageDaily      UsageDaily[]
   cacheEntries    CacheEntry[]
+  usageEvents     UsageEvent[]
 
   @@map("tenants")
 }
@@ -40,8 +39,9 @@ model ApiKey {
   expiresAt  DateTime? @db.Timestamptz()
   createdAt  DateTime  @default(now()) @db.Timestamptz()
 
-  tenant   Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  requests Request[]
+  tenant      Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  requests    Request[]
+  usageEvents UsageEvent[]
 
   @@index([keyHash])
   @@index([tenantId])
@@ -105,6 +105,9 @@ model Request {
   errorMessage     String?
   stream           Boolean  @default(false)
   requestHash      String?  @db.VarChar(64)
+  /// The client's X-Request-Id, stored for lookups and trusted for nothing.
+  /// `id` is the server-generated usageEventId (billing slice 3).
+  clientRequestId  String?  @db.VarChar(128)
   createdAt        DateTime @default(now()) @db.Timestamptz()
 
   tenant Tenant        @relation(fields: [tenantId], references: [id])
@@ -112,6 +115,7 @@ model Request {
   spans  RequestSpan[]
 
   @@index([tenantId, createdAt(sort: Desc)])
+  @@index([tenantId, clientRequestId])
   @@index([createdAt(sort: Desc)])
   @@index([tenantId, provider])
   @@map("requests")
@@ -122,13 +126,13 @@ model Request {
 // email addresses, names, or phone numbers. Callers are responsible for
 // pseudonymization before setting the x-user-id header.
 model RequestSpan {
-  id              String    @id @default(uuid()) @db.Uuid
-  sessionId       String    @db.VarChar(64)
-  tenantId        String    @db.Uuid
-  parentRequestId String?   @db.Uuid
-  requestId       String    @db.Uuid
-  userLabel       String?   @db.VarChar(255)
-  createdAt       DateTime  @default(now()) @db.Timestamptz()
+  id              String   @id @default(uuid()) @db.Uuid
+  sessionId       String   @db.VarChar(64)
+  tenantId        String   @db.Uuid
+  parentRequestId String?  @db.Uuid
+  requestId       String   @db.Uuid
+  userLabel       String?  @db.VarChar(255)
+  createdAt       DateTime @default(now()) @db.Timestamptz()
 
   request Request @relation(fields: [requestId], references: [id], onDelete: Cascade)
 
@@ -160,8 +164,6 @@ model UsageDaily {
   @@unique([tenantId, provider, model, date])
   @@map("usage_daily")
 }
-
-
 
 model ModelPricing {
   id                    String    @id @default(uuid()) @db.Uuid
@@ -195,4 +197,60 @@ model CacheEntry {
 
   @@unique([tenantId, requestHash])
   @@map("cache_entries")
+}
+
+// ─── Billing: metering (slice 3) ─────────────────────────────────────────────
+// Billing tables use snake_case table and column names. Enum-like columns are
+// text + CHECK, and usage_events is append-only (UPDATE/DELETE blocked by a
+// trigger). CHECKs and triggers live in the migration SQL, not here.
+
+/// One immutable fact per metered gateway request. The billing source of truth.
+model UsageEvent {
+  id                    String   @id @db.Uuid
+  tenantId              String   @map("tenant_id") @db.Uuid
+  apiKeyId              String   @map("api_key_id") @db.Uuid
+  clientRequestId       String?  @map("client_request_id") @db.VarChar(128)
+  provider              String   @db.VarChar(50)
+  model                 String   @db.VarChar(100)
+  requestedModel        String   @map("requested_model") @db.VarChar(100)
+  stream                Boolean
+  cacheHit              Boolean  @map("cache_hit")
+  /// success | provider_error_before_output | provider_error_midstream | client_disconnected | cache_hit
+  outcome               String
+  promptTokens          Int      @map("prompt_tokens")
+  completionTokens      Int      @map("completion_tokens")
+  /// provider | estimated | none
+  usageSource           String   @map("usage_source")
+  occurredAt            DateTime @map("occurred_at") @db.Timestamptz()
+  completedAt           DateTime @map("completed_at") @db.Timestamptz()
+  receivedAt            DateTime @default(now()) @map("received_at") @db.Timestamptz()
+  payloadHash           String   @map("payload_hash") @db.Char(64)
+  providerCostUsdMicros BigInt   @default(0) @map("provider_cost_usd_micros")
+  clockSkewClamped      Boolean  @default(false) @map("clock_skew_clamped")
+
+  tenant    Tenant                @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  apiKey    ApiKey                @relation(fields: [apiKeyId], references: [id], onDelete: Restrict)
+  conflicts UsageIngestConflict[]
+
+  @@index([tenantId, occurredAt])
+  @@index([apiKeyId, occurredAt])
+  @@map("usage_events")
+}
+
+/// A usage event id that arrived again with a different payload. First write
+/// wins; these rows are kept for reconciliation.
+model UsageIngestConflict {
+  id                  String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  usageEventId        String   @map("usage_event_id") @db.Uuid
+  tenantId            String   @map("tenant_id") @db.Uuid
+  existingPayloadHash String   @map("existing_payload_hash") @db.Char(64)
+  incomingPayloadHash String   @map("incoming_payload_hash") @db.Char(64)
+  incomingPayload     Json     @map("incoming_payload")
+  detectedAt          DateTime @default(now()) @map("detected_at") @db.Timestamptz()
+
+  usageEvent UsageEvent @relation(fields: [usageEventId], references: [id], onDelete: Restrict)
+
+  @@unique([usageEventId, incomingPayloadHash])
+  @@index([tenantId, detectedAt])
+  @@map("usage_ingest_conflicts")
 }
