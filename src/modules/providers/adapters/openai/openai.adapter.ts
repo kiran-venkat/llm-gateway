@@ -5,7 +5,10 @@ import {
   Message,
 } from '../../../../common/dto/gateway-request.dto';
 import { GatewayResponse } from '../../../../common/dto/gateway-response.dto';
-import { StreamChunk } from '../../../../common/dto/stream-chunk.dto';
+import {
+  StreamChunk,
+  StreamChunkUsage,
+} from '../../../../common/dto/stream-chunk.dto';
 import { GatewayError } from '../../../../common/dto/gateway-error.dto';
 
 export class OpenAIAdapter implements IProviderAdapter {
@@ -43,41 +46,71 @@ export class OpenAIAdapter implements IProviderAdapter {
     }
   }
 
+  /**
+   * Streams with `stream_options.include_usage`, so OpenAI sends one extra
+   * chunk with an empty `choices` array and the final `usage`; it is put on
+   * the done chunk. `signal` aborts the HTTP request. Any SDK error, before
+   * or after the first chunk, is rethrown as a GatewayError, except after an
+   * abort, where the stream just ends (the client already left).
+   */
   async *completeStream(
     request: GatewayRequest,
     apiKey: string,
+    signal?: AbortSignal,
   ): AsyncIterable<StreamChunk> {
-    const client = new OpenAI({ apiKey });
+    try {
+      const client = new OpenAI({ apiKey });
 
-    const stream = await client.chat.completions.create({
-      model: request.model,
-      messages: request.messages,
-      ...(request.maxTokens !== undefined && { max_tokens: request.maxTokens }),
-      ...(request.temperature !== undefined && {
-        temperature: request.temperature,
-      }),
-      stream: true,
-    });
+      const stream = await client.chat.completions.create(
+        {
+          model: request.model,
+          messages: request.messages,
+          ...(request.maxTokens !== undefined && {
+            max_tokens: request.maxTokens,
+          }),
+          ...(request.temperature !== undefined && {
+            temperature: request.temperature,
+          }),
+          stream: true,
+          stream_options: { include_usage: true },
+        },
+        { signal },
+      );
 
-    let chunkIndex = 0;
+      let chunkIndex = 0;
+      let usage: StreamChunkUsage | undefined;
 
-    for await (const chunk of stream) {
-      const content = chunk.choices[0]?.delta?.content;
-      // Skip empty/null deltas — OpenAI sends these on the first and last chunks
-      if (!content) continue;
+      for await (const chunk of stream) {
+        if (chunk.usage) {
+          usage = {
+            promptTokens: chunk.usage.prompt_tokens,
+            completionTokens: chunk.usage.completion_tokens,
+          };
+        }
+        const content = chunk.choices[0]?.delta?.content;
+        // Skip empty/null deltas: OpenAI sends these on the first and last
+        // chunks, and the usage chunk has no choices at all.
+        if (!content) continue;
+
+        yield {
+          content,
+          index: chunkIndex++,
+          done: false,
+        };
+      }
+
+      if (signal?.aborted) return;
 
       yield {
-        content,
-        index: chunkIndex++,
-        done: false,
+        content: '',
+        index: chunkIndex,
+        done: true,
+        ...(usage && { usage }),
       };
+    } catch (err: unknown) {
+      if (signal?.aborted) return;
+      throw this.mapError(err);
     }
-
-    yield {
-      content: '',
-      index: chunkIndex,
-      done: true,
-    };
   }
 
   estimateTokens(messages: Message[]): number {
