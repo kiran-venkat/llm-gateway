@@ -1,6 +1,9 @@
 import Anthropic, { APIError } from '@anthropic-ai/sdk';
 import { AnthropicAdapter } from './anthropic.adapter';
+import { EventEmitter } from 'events';
+import { Response } from 'express';
 import { GatewayRequest } from '../../../../common/dto/gateway-request.dto';
+import { StreamService } from '../../../stream/stream.service';
 
 // ---------------------------------------------------------------------------
 // Mock the Anthropic SDK constructor
@@ -45,6 +48,28 @@ function makeMessage(
 
 function makeApiError(status: number, message = 'err'): APIError {
   return new APIError(status, undefined, message, new Headers());
+}
+
+/** Minimal express Response stand-in that records SSE writes. */
+class PassThroughResponse extends EventEmitter {
+  writes: string[] = [];
+  writableEnded = false;
+  destroyed = false;
+  headersSent = false;
+  setHeader(): this {
+    return this;
+  }
+  flushHeaders(): void {
+    this.headersSent = true;
+  }
+  write(chunk: string): boolean {
+    this.writes.push(chunk);
+    return true;
+  }
+  end(): this {
+    this.writableEnded = true;
+    return this;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -188,6 +213,229 @@ describe('AnthropicAdapter (unit)', () => {
       expect(last.done).toBe(true);
       expect(last.content).toBe('');
       expect(last.index).toBe(2); // two text_delta events → final at index 2
+    });
+  });
+
+  describe('completeStream() — usage, signal, errors', () => {
+    const request: GatewayRequest = {
+      model: 'claude-haiku-4-5-20251001',
+      messages: [{ role: 'user', content: 'Hi' }],
+      tenantId: 'tenant-1',
+    };
+
+    type Event = Anthropic.MessageStreamEvent;
+
+    const messageStart = (inputTokens: number): Event =>
+      ({
+        type: 'message_start',
+        message: makeMessage({
+          content: [],
+          stop_reason: null,
+          usage: {
+            input_tokens: inputTokens,
+            output_tokens: 1,
+          } as Anthropic.Usage,
+        }),
+      }) as Event;
+    const textDelta = (text: string): Event => ({
+      type: 'content_block_delta',
+      index: 0,
+      delta: { type: 'text_delta', text },
+    });
+    const messageDelta = (outputTokens: number): Event =>
+      ({
+        type: 'message_delta',
+        delta: { stop_reason: 'end_turn', stop_sequence: null },
+        usage: { output_tokens: outputTokens },
+      }) as unknown as Event;
+    const messageStop: Event = { type: 'message_stop' };
+
+    /** A MessageStream look-alike: iterates `events`, then throws `error`. */
+    function streamOf(events: Event[], error?: unknown, onEnd?: () => void) {
+      return {
+        async *[Symbol.asyncIterator]() {
+          for (const e of events) yield e;
+          onEnd?.();
+          if (error !== undefined) throw error;
+        },
+      };
+    }
+
+    async function collect(
+      signal?: AbortSignal,
+    ): Promise<
+      import('../../../../common/dto/stream-chunk.dto').StreamChunk[]
+    > {
+      const out = [];
+      for await (const c of adapter.completeStream(request, FAKE_KEY, signal)) {
+        out.push(c);
+      }
+      return out;
+    }
+
+    it('yields promptTokens from message_start at once, completion from message_delta, both on done', async () => {
+      mockStream.mockReturnValue(
+        streamOf([
+          messageStart(25),
+          {
+            type: 'content_block_start',
+            index: 0,
+            content_block: { type: 'text', text: '', citations: null },
+          } as Event,
+          textDelta('hello'),
+          textDelta(' world'),
+          { type: 'content_block_stop', index: 0 },
+          messageDelta(9),
+          messageStop,
+        ]),
+      );
+
+      const chunks = await collect();
+
+      expect(chunks).toEqual([
+        { content: '', index: 0, done: false, usage: { promptTokens: 25 } },
+        { content: 'hello', index: 0, done: false },
+        { content: ' world', index: 1, done: false },
+        {
+          content: '',
+          index: 2,
+          done: true,
+          usage: { promptTokens: 25, completionTokens: 9 },
+        },
+      ]);
+    });
+
+    it('forwards the signal as the request options of messages.stream()', async () => {
+      mockStream.mockReturnValue(streamOf([textDelta('x')]));
+      const controller = new AbortController();
+
+      await collect(controller.signal);
+
+      expect(mockStream).toHaveBeenCalledTimes(1);
+      const [params, options] = mockStream.mock.calls[0] as [
+        Record<string, unknown>,
+        { signal?: AbortSignal },
+      ];
+      expect(params).toMatchObject({ max_tokens: 1024 });
+      expect(options.signal).toBe(controller.signal);
+    });
+
+    it('maps a 429 thrown before the first chunk to a GatewayError', async () => {
+      mockStream.mockReturnValue(streamOf([], makeApiError(429, 'slow down')));
+
+      await expect(collect()).rejects.toMatchObject({
+        code: 'rate_limit',
+        statusCode: 429,
+        retryable: true,
+        provider: 'anthropic',
+      });
+    });
+
+    it('maps a 429 thrown synchronously by messages.stream() to a GatewayError', async () => {
+      mockStream.mockImplementation(() => {
+        throw makeApiError(429, 'slow down');
+      });
+
+      await expect(collect()).rejects.toMatchObject({ statusCode: 429 });
+    });
+
+    it('maps a mid-stream error after message_start to a GatewayError', async () => {
+      mockStream.mockReturnValue(
+        streamOf(
+          [messageStart(25), textDelta('partial')],
+          makeApiError(529, 'overloaded'),
+        ),
+      );
+      const seen: string[] = [];
+
+      await expect(
+        (async () => {
+          for await (const c of adapter.completeStream(request, FAKE_KEY)) {
+            seen.push(c.content);
+          }
+        })(),
+      ).rejects.toMatchObject({
+        code: 'provider_unavailable',
+        statusCode: 503,
+      });
+      expect(seen).toEqual(['', 'partial']);
+    });
+
+    it('ends quietly (no throw, no done chunk) when the signal was aborted', async () => {
+      const controller = new AbortController();
+      mockStream.mockReturnValue(
+        streamOf(
+          [messageStart(25), textDelta('partial')],
+          new Error('Request was aborted.'),
+          () => controller.abort(),
+        ),
+      );
+
+      const chunks = await collect(controller.signal);
+
+      expect(chunks.map((c) => c.content)).toEqual(['', 'partial']);
+      expect(chunks.some((c) => c.done)).toBe(false);
+    });
+  });
+
+  describe('completeStream() through StreamService', () => {
+    it('mid-stream error after message_start → error_midstream, provider prompt, estimated completion', async () => {
+      const events: Anthropic.MessageStreamEvent[] = [
+        {
+          type: 'message_start',
+          message: makeMessage({
+            content: [],
+            stop_reason: null,
+            usage: { input_tokens: 25, output_tokens: 1 } as Anthropic.Usage,
+          }),
+        } as Anthropic.MessageStreamEvent,
+        {
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'text_delta', text: 'tok1 ' },
+        },
+        {
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'text_delta', text: 'tok2 ' },
+        },
+      ];
+      mockStream.mockReturnValue({
+        async *[Symbol.asyncIterator]() {
+          for (const e of events) yield e;
+          throw makeApiError(529, 'overloaded');
+        },
+      });
+
+      const res = new PassThroughResponse();
+      const onComplete = jest.fn();
+      const controller = new AbortController();
+      const request: GatewayRequest = {
+        model: 'claude-haiku-4-5-20251001',
+        messages: [{ role: 'user', content: 'Hi there' }],
+        tenantId: 'tenant-1',
+      };
+
+      await new StreamService().proxy({
+        chunks: adapter.completeStream(request, FAKE_KEY, controller.signal),
+        response: res as unknown as Response,
+        requestId: 'req-1',
+        abortController: controller,
+        estimatedPromptTokens: adapter.estimateTokens(request.messages),
+        onComplete,
+      });
+
+      expect(onComplete).toHaveBeenCalledTimes(1);
+      expect(onComplete.mock.calls[0][0]).toMatchObject({
+        outcome: 'error_midstream',
+        usage: { promptTokens: 25, completionTokens: 3 }, // 'tok1 tok2 ' = 10 chars
+        usageSource: 'estimated',
+        chunkCount: 2,
+        error: { code: 'provider_unavailable', statusCode: 503 },
+      });
+      // The usage-only chunk was not written: 2 content lines + error + [DONE].
+      expect(res.writes).toHaveLength(4);
+      expect(res.writes[2]).toBe('data: {"error":true}\n\n');
     });
   });
 
