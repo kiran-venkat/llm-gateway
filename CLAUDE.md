@@ -565,6 +565,26 @@ reads all latency samples for the previous day, computes exact
 p95, and upserts into usage_daily. Values are slightly stale
 intraday but exact after close. Acceptable for analytics use cases.
 
+### StreamService defers flushHeaders until first chunk
+
+Date: Billing slice 2a
+Reason: If SSE headers are flushed before the provider produces anything, a
+provider that fails immediately can only be reported as HTTP 200 + an in-band
+`{"error":true}` event, which clients and load balancers read as success.
+proxy() now pulls the first chunk, and only then sets the SSE headers and
+calls flushHeaders(). A failure before the first chunk sends nothing: proxy()
+rethrows and the controller returns a real status (503 for
+provider_unavailable) through GlobalExceptionFilter. After the first chunk the
+old rule holds (status is on the wire, errors go in-band). Trade-off: time to
+headers now equals time to first token, which SSE clients do not notice.
+Related: proxy() always reports a StreamOutcome (success | error_before_output |
+error_midstream | client_disconnected) through onComplete, exactly once, so
+every stream is metered. For error_before_output onComplete runs just before
+the rethrow (nothing was sent, so nothing is blocked). On client `close`
+it aborts the AbortController whose signal the adapter received and never
+writes to the closed response. Do not move flushHeaders() back above the
+first `next()`.
+
 ## Current Phase
 
 V1 COMPLETE (T01–T56). V2 IN PROGRESS.

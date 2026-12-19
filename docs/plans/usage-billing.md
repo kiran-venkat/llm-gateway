@@ -1,6 +1,6 @@
 # Plan: AI usage billing engine
 
-Status: **slice 1 done (local branch `feat/billing-s1-mock-harness`), slice 2 not started**
+Status: **slice 2a done (local branch `feat/billing-s2a-token-capture`, awaiting planning review), slice 2b next**
 Owner: Kiran. Plan/review chat: Claude (planning). Build chats: one per slice.
 Last updated: 2026-12-19
 
@@ -73,7 +73,7 @@ Last updated: 2026-12-19
 | D9 | **Graduated tiers only, with non-increasing prices**, measured on period-to-date tokens per (tenant, model, direction). Volume ("all units at the new tier") pricing is rejected. | Volume tiers retroactively reprice earlier calls, which a prepaid per-call ledger cannot do honestly. Non-increasing prices make "current tier price" a safe upper bound for reservations. |
 | D10 | **Every gateway request gets a server-generated `usage_event_id`** (UUID v4) as the idempotency key. The client's `X-Request-Id` is stored as `client_request_id` and trusted for nothing. | Fixes defect 3. |
 | D11 | **Settlement runs inline right after `res.end()`** (client already has its bytes), in one DB transaction: insert usage event (`ON CONFLICT DO NOTHING`) + rate + journal + resolve reservation. On failure it enqueues a BullMQ retry carrying the same event id. A sweeper is the last resort. | The durable record is Postgres, not a Redis queue. BullMQ is only the retry path. |
-| D12 | **Failure policy.** Provider error before first token → release, charge 0. Provider error midway → charge 0 by default (`charge_partial_on_provider_error=false`), tokens still recorded. Client disconnect → charge tokens generated (estimated if the provider gives no usage). Cache hit → metered, charged 0. Gateway-internal retries of the provider call → one event. | Customers aren't billed for our upstream failures; they are billed for what they asked for and then abandoned. |
+| D12 | **Failure policy: charge tokens delivered.** Provider error before first token → release, charge 0. Provider error midway **and** client disconnect → charge prompt + completion tokens delivered (provider-reported usage if it arrived, else the estimate; flagged `usage_source=estimated`). `billing_accounts.charge_partial_on_provider_error` exists but **defaults to `true`**. Client disconnect aborts the provider call. Cache hit → metered, charged 0. Gateway-internal retries of the provider call → one event. (User decision, 2026-12-19.) | The customer received value and we paid the provider; fair, explainable, and a disconnect-before-the-end trick doesn't make calls free. |
 | D13 | **All ledger accounts are per tenant**, including revenue and write-off. Platform totals = `SUM` across tenants. | A single global `revenue` row would serialize every settle across all tenants. |
 | D14 | **Postings are append-only.** UPDATE/DELETE on `ledger_postings` and `journal_entries` is blocked by trigger. Corrections are new reversing or adjusting entries. | Auditability; reconciliation can trust history. |
 | D15 | **Stripe gets hourly aggregates per tenant, not per-call meter events**, each with a deterministic `identifier` for idempotency. | Stays well under Stripe rate limits; idempotency is one key per window. |
@@ -266,8 +266,9 @@ Status legend: ⬜ not started · 🟨 in progress · ✅ done · 🔁 needs fix
 
 | # | Slice | Status |
 | --- | --- | --- |
-| 1 | Mock provider + integration test harness | ✅ 2026-12-19, branch `feat/billing-s1-mock-harness` (local, not pushed). Design per build prompt; see change log |
-| 2 | Accurate token capture: stream usage, failures, abort on disconnect | ⬜ |
+| 1 | Mock provider + integration test harness | ✅ 2026-12-19, branch `feat/billing-s1-mock-harness` (local, not pushed). Reviewed: tsc, `test:int` 30/30 re-run by planning chat. Design per build prompt; see change log |
+| 2a | Token capture, gateway side (mock only): stream outcomes, deferred headers, abort on disconnect, failure metering, idempotent `UsageJob`, `test:int` in CI | ✅ 2026-12-19, branch `feat/billing-s2a-token-capture` (local, not pushed; based on `feat/billing-s1-mock-harness`). CI job unverified until pushed. See change log |
+| 2b | Token capture, real adapters: OpenAI/Anthropic/Gemini stream usage + `signal` forwarding (SDKs mocked) | ⬜ |
 | 3 | Usage events: idempotent metering on every path | ⬜ |
 | 4 | Rate cards and rating | ⬜ |
 | 5 | Double-entry ledger + prepaid wallet (no hot-path wiring) | ⬜ |
@@ -337,7 +338,7 @@ real-Postgres test harness that every later slice builds on.
 **Goal:** every call, including failed and abandoned streams, yields correct
 or explicitly estimated token counts. This fixes defects 1, 2 and 7 for analytics before billing exists.
 
-**Touches:** three real adapters + mock, `IProviderAdapter.completeStream(request, apiKey, signal?)`, `StreamService` (returns `StreamOutcome {outcome, usage, usageSource, content, firstChunkMs, totalMs}`, listens for client `close`), `GatewayService` (both paths enqueue usage on error too, with the right `status`), `UsageJob` (made idempotent: `createRequest` → upsert-or-skip on id; `usage_daily` increment only when the request row was newly inserted, in one transaction).
+**Touches:** three real adapters + mock, `IProviderAdapter.completeStream(request, apiKey, signal?)`, `StreamService` (returns `StreamOutcome {outcome, usage, usageSource, content, firstChunkMs, totalMs}`, listens for client `close`, **defers `flushHeaders()` until the first chunk** so a failure before any output returns a real HTTP error instead of 200 + SSE error), `GatewayService` (both paths enqueue usage on error too, with the right `status`), `UsageJob` (made idempotent: `createRequest` → upsert-or-skip on id; `usage_daily` increment only when the request row was newly inserted, in one transaction).
 
 **Migrations:** none (maybe `requests.status` values documented: `success | error | error_midstream | client_disconnected | cached`).
 
@@ -345,7 +346,9 @@ or explicitly estimated token counts. This fixes defects 1, 2 and 7 for analytic
 
 **Tests:** unit per adapter; `StreamService` outcome matrix; integration for each mock scenario + disconnect (supertest request aborted mid-stream) + duplicate job replay.
 
-**Verify:** `curl -N` against `mock-slow` and Ctrl-C midway; the `requests` row shows `client_disconnected` and fewer tokens.
+**Also in slice 2:** mock `slow=MS` honours `signal` (stops yielding once aborted); a CI job running `npm run test:int` with Postgres 16 + Redis service containers (free on public repos).
+
+**Verify:** `curl -N` with `[[mock:slow=200]]` and Ctrl-C midway; the `requests` row shows `client_disconnected` and fewer tokens; `[[mock:fail_before]]` streamed returns HTTP 503.
 
 ---
 
@@ -485,7 +488,7 @@ Only claim what a script in the repo reproduces. Record results here as slices l
 | Stream failure metering coverage | % of midway failures/disconnects that yield an event (target 100%), exact vs estimated split | — |
 | Drift detection | `inject-drift.ts`: detection rate per drift type, false positives on clean data, time for 100k events | — |
 | Stripe sync accuracy | Σ meter quantity vs Σ ledger revenue per period (fake + one real test-mode run) | — |
-| Test count | before/after; unit vs integration vs concurrency | 514 unit before · after slice 1: 556 unit (39 suites) + 30 integration (3 suites) |
+| Test count | before/after; unit vs integration vs concurrency | 514 unit before · after slice 1: 556 unit (39 suites) + 30 integration (3 suites) · after slice 2a: 599 unit (39 suites) + 39 integration (4 suites) |
 
 ---
 
@@ -528,3 +531,45 @@ Only claim what a script in the repo reproduces. Record results here as slices l
   - `'mock'` added to the provider-config DTO enum so admins can configure it.
   - Observed (expected, slice 2 scope): a `fail_after` stream is still recorded
     in `requests` as `success` with `promptTokens = 0`.
+- 2026-12-19 (planning review of slice 1): two planning sessions had written this
+  file; this version (the one slice 1 committed) is canonical. **D12 corrected to
+  the user's decision: charge tokens delivered on midway provider errors and
+  disconnects** (`charge_partial_on_provider_error` defaults to `true`). Slice 2
+  gains: deferred `flushHeaders()` (pre-output stream failure → real 503),
+  abort-aware mock `slow`, and a `test:int` CI job. Slice 2 branches from
+  `feat/billing-s1-mock-harness` until slice 1 is merged to main.
+- 2026-12-19: slice 2 split into **2a** (gateway side, mock only) and **2b** (real adapters) to fit one build chat each.
+- 2026-12-19: **slice 2a done** on `feat/billing-s2a-token-capture` (branched from
+  `feat/billing-s1-mock-harness`, which is not merged yet). Deviations from the
+  build prompt / §5 "Slice 2":
+  - `StreamOutcome.usage` is always set (not optional), and the outcome carries
+    an extra `error?` (the provider error) so GatewayService can fill `errorCode`.
+  - Pre-output stream failures are metered through `onComplete` (called with
+    `error_before_output` just before `proxy()` rethrows), not by a separate
+    catch in GatewayService. Still exactly one job per request.
+  - `ProxyOptions` gains `abortController` and `estimatedPromptTokens`;
+    GatewayService creates the controller and passes its signal to the adapter.
+  - On disconnect, `iterator.return()` is called but not awaited, so an adapter
+    that ignores the signal (real adapters until 2b) cannot hang the request.
+    The abort plus a race on `next()` stop the gateway at once.
+  - Estimates use `ceil(chars / 4)` as the build prompt says, not bytes/4 (§4.1).
+    With the mock's `"tokN "` chunks this overestimates (5 chunks → 7 tokens).
+  - Stream path no longer enqueues a cache job for partial (failed/abandoned)
+    streams. Controller skips error mapping if headers were already sent.
+  - `UsageRepository.createRequest` was replaced by `recordRequest` (one
+    interactive transaction: raw `INSERT … ON CONFLICT (id) DO NOTHING`, then span
+    + `usage_daily` only if inserted) and `insertRequestIfAbsent`.
+  - Cost is now computed for **any** non-cached row with tokens > 0, as asked.
+    This includes pre-output `error` rows (prompt estimate × input price), which
+    slightly overstates analytics COGS, since providers usually do not bill a
+    request that failed before output. Planning chat to decide whether `error`
+    should be excluded.
+  - `MockAdapter.abortObservations` (last 100) records each observed abort.
+    Non-stream `complete()` does not take a signal (not in scope).
+  - Slice 1's integration test for streamed `fail_before` now expects 503.
+  - CI `integration` job is not in `build.needs` (kept minimal).
+  - Manual check: slice 1's `mock-tenant` in `llmgateway_billing_dev` has a provider
+    key encrypted with an unknown ENCRYPTION_KEY, so a second tenant
+    `mock-tenant-s2a` was seeded (with the `.env.test` dummy key), and a
+    `model_pricing` row for `mock/mock-small` was added to that dev DB. The
+    integration tests insert the same price row into the test DB themselves.
