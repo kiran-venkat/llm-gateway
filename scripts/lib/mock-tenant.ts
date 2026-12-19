@@ -33,6 +33,11 @@ function generateRawKey(): string {
 /**
  * Idempotently create the mock tenant, one API key and a `mock` provider
  * config whose key is a dummy value encrypted with `encryptionKey`.
+ *
+ * The provider config is (re)written on every call, encrypted with the
+ * CURRENT `encryptionKey`, so a tenant seeded under a different key is
+ * never stranded (the server would fail to decrypt it). The dummy value
+ * carries no secret, so overwriting it is always safe.
  */
 export async function upsertMockTenant(
   prisma: PrismaClient,
@@ -71,22 +76,22 @@ export async function upsertMockTenant(
   const config = await prisma.providerConfig.findUnique({
     where: { tenantId_provider: { tenantId: tenant.id, provider: 'mock' } },
   });
-  if (!config) {
-    const { ciphertext, iv } = encrypt(MOCK_DUMMY_PROVIDER_KEY, encryptionKey);
-    await prisma.providerConfig.create({
-      data: {
-        tenantId: tenant.id,
-        provider: 'mock',
-        apiKeyEncrypted: ciphertext,
-        apiKeyIv: iv,
-        isActive: true,
-        // High limits so load tests in later slices are not rate limited.
-        rateLimitRpm: 10_000,
-        rateLimitTpm: 10_000_000,
-      },
-    });
-    created.providerConfig = true;
-  }
+  const { ciphertext, iv } = encrypt(MOCK_DUMMY_PROVIDER_KEY, encryptionKey);
+  await prisma.providerConfig.upsert({
+    where: { tenantId_provider: { tenantId: tenant.id, provider: 'mock' } },
+    create: {
+      tenantId: tenant.id,
+      provider: 'mock',
+      apiKeyEncrypted: ciphertext,
+      apiKeyIv: iv,
+      isActive: true,
+      // High limits so load tests in later slices are not rate limited.
+      rateLimitRpm: 10_000,
+      rateLimitTpm: 10_000_000,
+    },
+    update: { apiKeyEncrypted: ciphertext, apiKeyIv: iv, isActive: true },
+  });
+  created.providerConfig = !config;
 
   return {
     tenantId: tenant.id,

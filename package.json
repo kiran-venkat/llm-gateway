@@ -20,6 +20,9 @@
     "test:debug": "node --inspect-brk -r tsconfig-paths/register -r ts-node/register node_modules/.bin/jest --runInBand",
     "test:e2e": "jest --config ./test/jest-e2e.json",
     "test:int": "jest --config ./test/jest-integration.json --runInBand",
+    "dev:billing:migrate": "DOTENV_CONFIG_PATH=.env.billing-dev DOTENV_CONFIG_QUIET=true node -r dotenv/config node_modules/prisma/build/index.js migrate deploy",
+    "dev:billing:seed": "DOTENV_CONFIG_PATH=.env.billing-dev DOTENV_CONFIG_QUIET=true node -r dotenv/config -r ts-node/register scripts/seed-mock.ts",
+    "dev:billing:start": "DOTENV_CONFIG_PATH=.env.billing-dev DOTENV_CONFIG_QUIET=true node -r dotenv/config dist/main",
     "prepare": "husky"
   },
   "dependencies": {
