@@ -7,11 +7,11 @@ if (!globalThis.crypto) {
 }
 
 import { NestFactory } from '@nestjs/core';
-import { ValidationPipe, Logger } from '@nestjs/common';
+import { Logger } from '@nestjs/common';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { writeFileSync } from 'fs';
 import { AppModule } from './app.module';
-import { GlobalExceptionFilter } from './common/filters/global-exception.filter';
+import { applyGlobalPipesAndFilters } from './app.setup';
 
 // Force-exit timeout: if graceful drain exceeds this, kill the process.
 // Keeps BullMQ/Bull jobs from hanging shutdown indefinitely.
@@ -59,8 +59,7 @@ async function bootstrap() {
   });
 
   const nodeEnv = process.env.NODE_ENV ?? 'production';
-  app.useGlobalFilters(new GlobalExceptionFilter(nodeEnv));
-  app.useGlobalPipes(new ValidationPipe({ transform: true, whitelist: true }));
+  applyGlobalPipesAndFilters(app, nodeEnv);
 
   // ── OpenAPI / Swagger ────────────────────────────────────────────────────────
   const swaggerConfig = new DocumentBuilder()
