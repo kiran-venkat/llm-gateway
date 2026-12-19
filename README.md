@@ -192,30 +192,56 @@ they are stripped before counting tokens):
 | `[[mock:no_usage]]` | Final stream chunk carries no usage |
 | `[[mock:retryable_once]]` | Non-stream: first attempt fails retryably, the gateway's retry succeeds |
 
-### Manual testing with the mock (port 3100)
+### Billing dev environment (manual testing with the mock, port 3100)
 
-Uses a separate database and Redis DB so it never touches the main dev or demo
-data:
+A reproducible manual setup with its own Postgres database and Redis DB 14, so
+it never touches the main dev or demo data. All settings come from the
+committed `.env.billing-dev` (dummy local values only, not secrets). No real
+provider keys are needed: only the free `mock` provider is configured.
 
 ```bash
+# 0. Once (or to start fresh): create the database
+#    (to reset: dropdb -h localhost -U gateway llmgateway_billing_dev)
 createdb -h localhost -U gateway llmgateway_billing_dev
-export DATABASE_URL=postgresql://gateway@localhost:5432/llmgateway_billing_dev
-export ENCRYPTION_KEY=$(openssl rand -hex 32)   # keep it for the server too
-npx prisma migrate deploy
-npx ts-node scripts/seed-mock.ts   # idempotent; prints the API key once
 
+# 1. Apply migrations
+npm run dev:billing:migrate
+
+# 2. Seed: tenant, API key (printed only when created), mock provider config
+#    re-encrypted with the current ENCRYPTION_KEY, mock model_pricing.
+#    Safe to run again at any time.
+npm run dev:billing:seed
+
+# 3. Build and start on :3100 (seed before starting: prices load at boot)
 npm run build
-NODE_ENV=development PORT=3100 REDIS_URL=redis://localhost:6379/14 \
-  ADMIN_SECRET=dev-secret-123 MOCK_PROVIDER_ENABLED=true node dist/main
+npm run dev:billing:start
 
+# 4. Call it with the key from step 2
+KEY=lgk_...
+curl localhost:3100/v1/chat/completions \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"mock-small","max_tokens":5,"messages":[{"role":"user","content":"hi"}]}'
 curl -N localhost:3100/v1/chat/completions \
   -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
   -d '{"model":"mock-small","stream":true,"max_tokens":5,
        "messages":[{"role":"user","content":"hi [[mock:fail_after=3]]"}]}'
+
+# 5. Inspect what was metered
+psql -h localhost -U gateway llmgateway_billing_dev -c \
+  'SELECT status, "promptTokens", "completionTokens", "costUsd" FROM requests ORDER BY "createdAt" DESC LIMIT 5;'
+```
+
+Lost the API key? A re-run of the seed does not print it again (raw keys are
+never stored). Create another with the dummy admin secret:
+
+```bash
+curl localhost:3100/api/v1/keys -H 'Authorization: Bearer billing-dev-admin-secret' \
+  -H 'Content-Type: application/json' -d '{"tenant_id":"<id printed by the seed>","name":"dev"}'
 ```
 
 `scripts/seed-mock.ts` refuses any database that is not on localhost or not
-named `llmgateway_billing_dev` / `*_test`.
+named `llmgateway_billing_dev` / `*_test`. Starting the server rewrites
+`openapi.json`; discard that change.
 
 ### Adding a new provider
 
