@@ -585,6 +585,22 @@ it aborts the AbortController whose signal the adapter received and never
 writes to the closed response. Do not move flushHeaders() back above the
 first `next()`.
 
+### Real adapters report stream usage and end quietly on abort
+
+Date: Billing slice 2b
+Reason: Each adapter's completeStream() asks for provider usage (OpenAI
+`stream_options.include_usage`, Anthropic `message_start`/`message_delta`,
+Gemini `usageMetadata`), forwards the AbortSignal to the SDK, and wraps its
+whole body so any SDK error, before or after the first chunk, is rethrown as
+`this.mapError(err)`. That is why a provider 429 on a stream is HTTP 429, not
+500. Exception: if `signal.aborted`, the generator returns without throwing
+(the client already left; StreamService records client_disconnected).
+Usage-only chunks (empty content, not done) are never written and never
+flush headers; usage counts as `provider` only when the done chunk carries
+it. See the StreamChunk doc comment. Pre-output `error` rows get costUsd 0 in
+UsageJob. Do not move mapError() back out of the stream path, and do not let
+usage-only chunks flush headers.
+
 ## Current Phase
 
 V1 COMPLETE (T01–T56). V2 IN PROGRESS.
