@@ -37,9 +37,7 @@ function makeJob(data: UsageJobData): Job<UsageJobData> {
 
 function makeUsageRepo(): jest.Mocked<UsageRepository> {
   return {
-    createRequest: jest.fn().mockResolvedValue(undefined),
-    upsertDailyUsage: jest.fn().mockResolvedValue(undefined),
-    createRequestSpan: jest.fn().mockResolvedValue(undefined),
+    recordRequest: jest.fn().mockResolvedValue(true),
   } as unknown as jest.Mocked<UsageRepository>;
 }
 
@@ -101,12 +99,12 @@ describe('UsageJob', () => {
     );
   });
 
-  it('calls createRequest with the correct job data', async () => {
+  it('records the request with the job data (one repository call)', async () => {
     const data = makeJobData();
     await job.process(makeJob(data));
 
-    expect(usageRepo.createRequest).toHaveBeenCalledTimes(1);
-    expect(usageRepo.createRequest).toHaveBeenCalledWith(
+    expect(usageRepo.recordRequest).toHaveBeenCalledTimes(1);
+    expect(usageRepo.recordRequest).toHaveBeenCalledWith(
       expect.objectContaining<Partial<UsageJobData>>({
         requestId: data.requestId,
         tenantId: data.tenantId,
@@ -114,22 +112,25 @@ describe('UsageJob', () => {
         model: data.model,
         promptTokens: data.promptTokens,
         completionTokens: data.completionTokens,
+        sessionId: data.sessionId,
       }),
     );
   });
 
-  it('calls upsertDailyUsage after createRequest', async () => {
+  it('records the request before the budget check', async () => {
     const callOrder: string[] = [];
-    usageRepo.createRequest.mockImplementation(async () => {
-      callOrder.push('createRequest');
+    usageRepo.recordRequest.mockImplementation(async () => {
+      callOrder.push('recordRequest');
+      return true;
     });
-    usageRepo.upsertDailyUsage.mockImplementation(async () => {
-      callOrder.push('upsertDailyUsage');
+    budgetChecker.checkBudget.mockImplementation(async () => {
+      callOrder.push('checkBudget');
+      return { status: 'ok', pct: 10, monthlySpend: 1, monthlyBudget: 10 };
     });
 
     await job.process(makeJob(makeJobData()));
 
-    expect(callOrder).toEqual(['createRequest', 'upsertDailyUsage']);
+    expect(callOrder).toEqual(['recordRequest', 'checkBudget']);
   });
 
   it('calculates cost when costUsd is 0 and status is success', async () => {
@@ -145,36 +146,78 @@ describe('UsageJob', () => {
       data.completionTokens,
     );
     // The recalculated cost is passed to the repo
-    expect(usageRepo.createRequest).toHaveBeenCalledWith(
+    expect(usageRepo.recordRequest).toHaveBeenCalledWith(
       expect.objectContaining({ costUsd: 0.0000368 }),
     );
   });
+
+  it.each(['error', 'error_midstream', 'client_disconnected'] as const)(
+    'calculates cost for status %s when tokens were used',
+    async (status) => {
+      const data = makeJobData({ costUsd: 0, status, stream: true });
+      costCalculator.calculateCost.mockResolvedValue(0.00002);
+
+      await job.process(makeJob(data));
+
+      expect(costCalculator.calculateCost).toHaveBeenCalledTimes(1);
+      expect(usageRepo.recordRequest).toHaveBeenCalledWith(
+        expect.objectContaining({ status, costUsd: 0.00002 }),
+      );
+    },
+  );
 
   it('does NOT recalculate cost when costUsd is already set', async () => {
     const data = makeJobData({ costUsd: 0.005 });
     await job.process(makeJob(data));
 
     expect(costCalculator.calculateCost).not.toHaveBeenCalled();
-    expect(usageRepo.createRequest).toHaveBeenCalledWith(
+    expect(usageRepo.recordRequest).toHaveBeenCalledWith(
       expect.objectContaining({ costUsd: 0.005 }),
     );
   });
 
-  it('does NOT recalculate cost when status is not success (even if costUsd is 0)', async () => {
-    const data = makeJobData({ costUsd: 0, status: 'error' });
+  it('does NOT calculate cost for a cached request', async () => {
+    const data = makeJobData({ costUsd: 0, status: 'cached', cacheHit: true });
     await job.process(makeJob(data));
 
     expect(costCalculator.calculateCost).not.toHaveBeenCalled();
   });
 
-  it('does not throw when repository throws — lets BullMQ handle retry', async () => {
-    usageRepo.createRequest.mockRejectedValue(new Error('DB connection lost'));
+  it('does NOT calculate cost when no tokens were used', async () => {
+    const data = makeJobData({
+      costUsd: 0,
+      status: 'error',
+      promptTokens: 0,
+      completionTokens: 0,
+    });
+    await job.process(makeJob(data));
+
+    expect(costCalculator.calculateCost).not.toHaveBeenCalled();
+  });
+
+  it('rejects when the repository throws — lets Bull retry — and skips later steps', async () => {
+    usageRepo.recordRequest.mockRejectedValue(new Error('DB connection lost'));
 
     await expect(job.process(makeJob(makeJobData()))).rejects.toThrow(
       'DB connection lost',
     );
-    // upsertDailyUsage should NOT be called if createRequest fails
-    expect(usageRepo.upsertDailyUsage).not.toHaveBeenCalled();
+    expect(mockRedis.zadd).not.toHaveBeenCalled();
+    expect(budgetChecker.checkBudget).not.toHaveBeenCalled();
+  });
+
+  it('a replay (row already recorded) still completes the idempotent steps', async () => {
+    usageRepo.recordRequest.mockResolvedValue(false);
+    const data = makeJobData();
+
+    await expect(job.process(makeJob(data))).resolves.toBeUndefined();
+
+    // ZADD is keyed by requestId, so repeating it is harmless.
+    expect(mockRedis.zadd).toHaveBeenCalledWith(
+      expect.any(String),
+      data.latencyMs,
+      data.requestId,
+    );
+    expect(budgetChecker.checkBudget).toHaveBeenCalledTimes(1);
   });
 
   it('does not set Redis key when budget status is warning (80%+)', async () => {
@@ -191,30 +234,6 @@ describe('UsageJob', () => {
     // Budget warn logging is now owned by BudgetCheckerService, not UsageJob.
     // UsageJob only sets the Redis block key on exceeded — not on warning.
     expect(mockRedis.set).not.toHaveBeenCalled();
-  });
-
-  it('creates a RequestSpan with correct sessionId, requestId, and userLabel', async () => {
-    const data = makeJobData({
-      sessionId: 'session-test-1111-2222-3333-444444444444',
-      userLabel: 'alice',
-    });
-    await job.process(makeJob(data));
-
-    expect(usageRepo.createRequestSpan).toHaveBeenCalledWith({
-      sessionId: 'session-test-1111-2222-3333-444444444444',
-      tenantId: data.tenantId,
-      requestId: data.requestId,
-      userLabel: 'alice',
-    });
-  });
-
-  it('creates a RequestSpan without userLabel when not supplied', async () => {
-    const data = makeJobData({ userLabel: undefined });
-    await job.process(makeJob(data));
-
-    expect(usageRepo.createRequestSpan).toHaveBeenCalledWith(
-      expect.objectContaining({ userLabel: undefined }),
-    );
   });
 
   it('ZADDs latency sample to Redis sorted set after recording usage', async () => {
@@ -267,53 +286,99 @@ describe('UsageJob', () => {
 // ---------------------------------------------------------------------------
 
 describe('UsageRepository', () => {
-  function makePrisma(): jest.Mocked<PrismaService> {
-    return {
-      request: {
-        create: jest.fn().mockResolvedValue({}),
-      },
-      $executeRaw: jest.fn().mockResolvedValue(1),
-    } as unknown as jest.Mocked<PrismaService>;
+  interface MockTx {
+    $executeRaw: jest.Mock;
+    requestSpan: { create: jest.Mock };
   }
 
-  it('createRequest uses the pre-generated requestId as PK', async () => {
+  function makePrisma(insertCount = 1): {
+    prisma: jest.Mocked<PrismaService>;
+    tx: MockTx;
+  } {
+    const tx: MockTx = {
+      // First call is the requests INSERT; later calls the usage_daily upsert.
+      $executeRaw: jest
+        .fn()
+        .mockResolvedValueOnce(insertCount)
+        .mockResolvedValue(1),
+      requestSpan: { create: jest.fn().mockResolvedValue({}) },
+    };
+    const prisma = {
+      ...tx,
+      $transaction: jest.fn(async (fn: (client: MockTx) => Promise<unknown>) =>
+        fn(tx),
+      ),
+    } as unknown as jest.Mocked<PrismaService>;
+    return { prisma, tx };
+  }
+
+  async function makeRepo(insertCount = 1) {
     const { UsageRepository: Repo } = await import('../usage.repository');
-    const prisma = makePrisma();
-    const repo = new Repo(prisma);
-    const data = makeJobData({ requestId: 'req-fixed-id-1234' });
+    const { prisma, tx } = makePrisma(insertCount);
+    return { repo: new Repo(prisma), prisma, tx };
+  }
 
-    await repo.createRequest(data);
+  /** The Prisma.Sql object passed to $executeRaw for the requests INSERT. */
+  function insertSql(tx: MockTx): { sql: string; values: unknown[] } {
+    return tx.$executeRaw.mock.calls[0][0] as {
+      sql: string;
+      values: unknown[];
+    };
+  }
 
-    expect(prisma.request.create).toHaveBeenCalledWith(
-      expect.objectContaining({
-        data: expect.objectContaining({ id: 'req-fixed-id-1234' }),
-      }),
-    );
+  /** Interpolated values of the tagged-template usage_daily upsert. */
+  function upsertValues(mock: jest.Mock, call = 0): unknown[] {
+    const [, ...values] = mock.mock.calls[call] as unknown[];
+    return values;
+  }
+
+  it('recordRequest runs insert, span and daily upsert in one transaction', async () => {
+    const { repo, prisma, tx } = await makeRepo(1);
+    const data = makeJobData({ userLabel: 'opaque-label' });
+
+    await expect(repo.recordRequest(data)).resolves.toBe(true);
+
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+    expect(tx.$executeRaw).toHaveBeenCalledTimes(2);
+    expect(tx.requestSpan.create).toHaveBeenCalledWith({
+      data: {
+        sessionId: data.sessionId,
+        tenantId: data.tenantId,
+        requestId: data.requestId,
+        userLabel: 'opaque-label',
+        parentRequestId: null,
+      },
+    });
   });
 
-  it('createRequest maps all fields including totalTokens sum', async () => {
-    const { UsageRepository: Repo } = await import('../usage.repository');
-    const prisma = makePrisma();
-    const repo = new Repo(prisma);
-    const data = makeJobData({ promptTokens: 16, completionTokens: 6 });
+  it('recordRequest skips the span and the daily upsert when the insert conflicts', async () => {
+    const { repo, tx } = await makeRepo(0);
 
-    await repo.createRequest(data);
+    await expect(repo.recordRequest(makeJobData())).resolves.toBe(false);
 
-    expect(prisma.request.create).toHaveBeenCalledWith(
-      expect.objectContaining({
-        data: expect.objectContaining({
-          promptTokens: 16,
-          completionTokens: 6,
-          totalTokens: 22,
-        }),
-      }),
-    );
+    expect(tx.$executeRaw).toHaveBeenCalledTimes(1); // the INSERT only
+    expect(tx.requestSpan.create).not.toHaveBeenCalled();
+  });
+
+  it('the requests INSERT uses ON CONFLICT (id) DO NOTHING with the pre-generated id', async () => {
+    const { repo, tx } = await makeRepo(1);
+    const data = makeJobData({
+      requestId: 'req-fixed-id-1234',
+      promptTokens: 16,
+      completionTokens: 6,
+    });
+
+    await repo.insertRequestIfAbsent(data, tx as never);
+
+    const { sql, values } = insertSql(tx);
+    expect(sql).toMatch(/INSERT INTO requests/);
+    expect(sql).toMatch(/ON CONFLICT \("id"\) DO NOTHING/);
+    expect(values[0]).toBe('req-fixed-id-1234');
+    expect(values).toEqual(expect.arrayContaining([16, 6, 22]));
   });
 
   it('upsertDailyUsage calls $executeRaw exactly once', async () => {
-    const { UsageRepository: Repo } = await import('../usage.repository');
-    const prisma = makePrisma();
-    const repo = new Repo(prisma);
+    const { repo, prisma } = await makeRepo();
 
     await repo.upsertDailyUsage(makeJobData());
 
@@ -321,9 +386,7 @@ describe('UsageRepository', () => {
   });
 
   it('upsertDailyUsage passes correct increment values to $executeRaw', async () => {
-    const { UsageRepository: Repo } = await import('../usage.repository');
-    const prisma = makePrisma();
-    const repo = new Repo(prisma);
+    const { repo, prisma } = await makeRepo();
     const data = makeJobData({
       promptTokens: 16,
       completionTokens: 6,
@@ -335,10 +398,7 @@ describe('UsageRepository', () => {
 
     await repo.upsertDailyUsage(data);
 
-    // $executeRaw tagged template calls the mock as f(stringsArray, v1, v2, ...)
-    // Rest args (index 1+) are the interpolated values in order.
-    const [, ...values] = (prisma.$executeRaw as jest.Mock).mock
-      .calls[0] as unknown[];
+    const values = upsertValues(prisma.$executeRaw as unknown as jest.Mock);
     expect(values).toContain(data.tenantId);
     expect(values).toContain(data.provider);
     expect(values).toContain(data.model);
@@ -349,4 +409,22 @@ describe('UsageRepository', () => {
     // isCached = 0 for cacheHit:false
     expect(values).toContain(0);
   });
+
+  // Values 5-7 of the upsert are isSuccess, isCached, isError (VALUES order).
+  it.each([
+    ['success', [1, 0, 0]],
+    ['error', [0, 0, 1]],
+    ['error_midstream', [0, 0, 1]],
+    ['client_disconnected', [0, 0, 0]],
+  ] as const)(
+    'upsertDailyUsage counts status %s as [success, cached, error] = %j',
+    async (status, flags) => {
+      const { repo, prisma } = await makeRepo();
+
+      await repo.upsertDailyUsage(makeJobData({ status }));
+
+      const values = upsertValues(prisma.$executeRaw as unknown as jest.Mock);
+      expect(values.slice(5, 8)).toEqual(flags);
+    },
+  );
 });

@@ -17,7 +17,17 @@ export interface UsageJobData {
   provider: string;
   model: string;
   requestedModel: string;
-  status: 'success' | 'error' | 'cached' | 'rate_limited';
+  /**
+   * error = failed before any output; error_midstream = failed after some
+   * output was streamed; client_disconnected = the client left mid-stream.
+   */
+  status:
+    | 'success'
+    | 'error'
+    | 'error_midstream'
+    | 'client_disconnected'
+    | 'cached'
+    | 'rate_limited';
   cacheHit: boolean;
   cacheType?: 'exact' | 'semantic';
   promptTokens: number;
@@ -53,20 +63,30 @@ export class UsageJob {
   @Process('track-usage')
   async process(job: Job<UsageJobData>): Promise<void> {
     // Step ordering is load-bearing:
-    //   Step 2 (createRequest) must precede step 3 (createRequestSpan) — FK on requestId.
-    //   Step 4 (upsertDailyUsage) must precede step 7 (budget check) — BudgetCheckerService
-    //   queries usage_daily; if checkBudget ran before upsertDailyUsage, the aggregate would
-    //   exclude the current request's cost, so the exceeded threshold might never be reached
-    //   for the request that actually crosses it.
+    //   Step 2 (requests row, span, usage_daily) must precede step 5 (budget check):
+    //   BudgetCheckerService queries usage_daily; if checkBudget ran first, the
+    //   aggregate would exclude the current request's cost.
+    //
+    // Idempotency: step 2 is one transaction that inserts the requests row with
+    // ON CONFLICT DO NOTHING and touches request_spans / usage_daily only when
+    // the row is new. A retried or replayed job therefore changes nothing there,
+    // and still runs steps 3-5, which are safe to repeat (ZADD per member,
+    // budget check is a read + idempotent SET).
 
     // Shallow copy so we can patch costUsd without mutating the job data
     const data: UsageJobData = { ...job.data };
 
-    // Step 1: Calculate cost if not already set.
-    // GatewayService pre-calculates cost on the non-streaming path, but
-    // streaming sends costUsd=0 (no token counts until stream ends).
-    // The job recalculates here as the safety net for both cases.
-    if (data.costUsd === 0 && data.status === 'success') {
+    // Step 1: Calculate cost (analytics COGS) if not already set.
+    // GatewayService pre-calculates cost on the non-streaming success path;
+    // streams and failed calls send costUsd=0. Any non-cached call that used
+    // tokens has a provider cost, including midway errors and disconnects.
+    const tokens = data.promptTokens + data.completionTokens;
+    if (
+      data.costUsd === 0 &&
+      !data.cacheHit &&
+      data.status !== 'cached' &&
+      tokens > 0
+    ) {
       data.costUsd = await this.costCalculator.calculateCost(
         data.provider,
         data.model,
@@ -75,22 +95,16 @@ export class UsageJob {
       );
     }
 
-    // Step 2: Write request record
-    await this.usageRepo.createRequest(data);
+    // Step 2: requests row + request span + usage_daily, in one transaction.
+    const inserted = await this.usageRepo.recordRequest(data);
+    if (!inserted) {
+      this.logger.warn('Usage job replay: request already recorded', {
+        requestId: data.requestId,
+        tenantId: data.tenantId,
+      });
+    }
 
-    // Step 3: Create RequestSpan for session tracing.
-    // FK on requestId — must run after createRequest so the parent row exists.
-    await this.usageRepo.createRequestSpan({
-      sessionId: data.sessionId,
-      tenantId: data.tenantId,
-      requestId: data.requestId,
-      userLabel: data.userLabel,
-    });
-
-    // Step 4: Upsert daily aggregates
-    await this.usageRepo.upsertDailyUsage(data);
-
-    // Step 5: Record latency sample in Redis sorted set for DailyCloseJob p95 computation.
+    // Step 3: Record latency sample in Redis sorted set for DailyCloseJob p95 computation.
     // ZADD tenant:{id}:latency:{provider}:{model}:{YYYY-MM-DD} score=latencyMs member=requestId
     // Key TTL: 48 hours — DailyCloseJob deletes the key after processing.
     if (data.latencyMs !== undefined) {
@@ -100,7 +114,7 @@ export class UsageJob {
       await this.redis.expire(latencyKey, 48 * 60 * 60);
     }
 
-    // Step 6: Log completion
+    // Step 4: Log completion
     this.logger.log('Usage tracked', {
       requestId: data.requestId,
       tenantId: data.tenantId,
@@ -111,7 +125,7 @@ export class UsageJob {
       latencyMs: data.latencyMs,
     });
 
-    // Step 7: Budget check — BudgetCheckerService logs warn/error internally.
+    // Step 5: Budget check — BudgetCheckerService logs warn/error internally.
     // Fire after DB writes so the sum in usage_daily already includes this request.
     const budget = await this.budgetChecker.checkBudget(
       data.tenantId,
