@@ -6,6 +6,7 @@ import {
   RECORD_USAGE_EVENT_JOB,
   SETTLE_ENQUEUE_TIMEOUT_MS,
 } from './metering.constants';
+import { UsageRater } from '../rating/usage-rater.service';
 import { usageEventPayloadHash } from './usage-event-hash.util';
 import { UsageEvent } from './usage-event.types';
 import { UsageEventsRepository } from './usage-events.repository';
@@ -35,9 +36,12 @@ describe('UsageRecorder', () => {
   let repo: jest.Mocked<
     Pick<
       UsageEventsRepository,
-      'insertIfAbsent' | 'findPayloadHash' | 'insertConflict'
+      'insertIfAbsent' | 'findPayloadHash' | 'insertConflict' | 'transaction'
     >
   >;
+  let rater: { chargeEvent: jest.Mock };
+  const TX = { tx: true };
+  const STORED = { occurredAt: new Date(EVENT.occurredAt) };
   let queue: { add: jest.Mock };
   let recorder: UsageRecorder;
   let warn: jest.SpyInstance;
@@ -45,13 +49,16 @@ describe('UsageRecorder', () => {
 
   beforeEach(() => {
     repo = {
-      insertIfAbsent: jest.fn().mockResolvedValue(true),
+      insertIfAbsent: jest.fn().mockResolvedValue(STORED),
       findPayloadHash: jest.fn(),
       insertConflict: jest.fn().mockResolvedValue(true),
-    };
+      transaction: jest.fn(<T>(fn: (tx: unknown) => Promise<T>) => fn(TX)),
+    } as unknown as typeof repo;
+    rater = { chargeEvent: jest.fn().mockResolvedValue(undefined) };
     queue = { add: jest.fn().mockResolvedValue({ id: EVENT.id }) };
     recorder = new UsageRecorder(
       repo as unknown as UsageEventsRepository,
+      rater as unknown as UsageRater,
       queue as unknown as Queue,
     );
     warn = jest
@@ -65,14 +72,36 @@ describe('UsageRecorder', () => {
   afterEach(() => jest.restoreAllMocks());
 
   describe('record()', () => {
-    it('inserts with the canonical payload hash → inserted', async () => {
+    it('inserts with the canonical payload hash and rates in the same transaction → inserted', async () => {
       await expect(recorder.record(EVENT)).resolves.toBe('inserted');
-      expect(repo.insertIfAbsent).toHaveBeenCalledWith(EVENT, HASH);
+      expect(repo.transaction).toHaveBeenCalledTimes(1);
+      expect(repo.insertIfAbsent).toHaveBeenCalledWith(EVENT, HASH, TX);
+      // Rated with the STORED occurred_at, on the same transaction client.
+      expect(rater.chargeEvent).toHaveBeenCalledWith(
+        TX,
+        EVENT,
+        STORED.occurredAt,
+      );
       expect(repo.findPayloadHash).not.toHaveBeenCalled();
     });
 
+    it('a duplicate is never rated', async () => {
+      repo.insertIfAbsent.mockResolvedValue(null);
+      repo.findPayloadHash.mockResolvedValue({
+        tenantId: EVENT.tenantId,
+        payloadHash: HASH,
+      });
+      await expect(recorder.record(EVENT)).resolves.toBe('duplicate');
+      expect(rater.chargeEvent).not.toHaveBeenCalled();
+    });
+
+    it('a rating error propagates (the transaction rolls the event back)', async () => {
+      rater.chargeEvent.mockRejectedValue(new Error('bad tiers'));
+      await expect(recorder.record(EVENT)).rejects.toThrow('bad tiers');
+    });
+
     it('existing row with the same hash → duplicate, no conflict row', async () => {
-      repo.insertIfAbsent.mockResolvedValue(false);
+      repo.insertIfAbsent.mockResolvedValue(null);
       repo.findPayloadHash.mockResolvedValue({
         tenantId: EVENT.tenantId,
         payloadHash: HASH,
@@ -82,7 +111,7 @@ describe('UsageRecorder', () => {
     });
 
     it('existing row with a different hash → conflict row + warning', async () => {
-      repo.insertIfAbsent.mockResolvedValue(false);
+      repo.insertIfAbsent.mockResolvedValue(null);
       repo.findPayloadHash.mockResolvedValue({
         tenantId: EVENT.tenantId,
         payloadHash: 'f'.repeat(64),
@@ -100,7 +129,7 @@ describe('UsageRecorder', () => {
     });
 
     it('same hash under another tenant is still a conflict', async () => {
-      repo.insertIfAbsent.mockResolvedValue(false);
+      repo.insertIfAbsent.mockResolvedValue(null);
       repo.findPayloadHash.mockResolvedValue({
         tenantId: '99999999-9999-4999-8999-999999999999',
         payloadHash: HASH,
@@ -109,7 +138,7 @@ describe('UsageRecorder', () => {
     });
 
     it('conflicted insert but no row found → throws (retryable)', async () => {
-      repo.insertIfAbsent.mockResolvedValue(false);
+      repo.insertIfAbsent.mockResolvedValue(null);
       repo.findPayloadHash.mockResolvedValue(null);
       await expect(recorder.record(EVENT)).rejects.toThrow(/not found/);
     });

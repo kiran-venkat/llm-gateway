@@ -11,6 +11,7 @@ import { ProvidersModule } from './modules/providers/providers.module';
 import { GatewayModule } from './modules/gateway/gateway.module';
 import { AnalyticsModule } from './modules/analytics/analytics.module';
 import { HealthModule } from './health/health.module';
+import { RatingModule } from './modules/billing/rating/rating.module';
 
 @Module({
   imports: [
@@ -36,6 +37,7 @@ import { HealthModule } from './health/health.module';
     ProvidersModule,
     GatewayModule,
     AnalyticsModule,
+    RatingModule,
     HealthModule,
   ],
 })

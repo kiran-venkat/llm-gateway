@@ -1,10 +1,21 @@
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
+import { DbClient } from '../db-client';
+import {
+  RECORD_TX_MAX_WAIT_MS,
+  RECORD_TX_TIMEOUT_MS,
+} from './metering.constants';
 import { UsageEvent } from './usage-event.types';
 
 /** occurred_at further than this ahead of the DB clock is clamped (§4.5). */
 export const CLOCK_SKEW_TOLERANCE = '5 minutes';
+
+/** What the insert stored, for the rest of the record() transaction. */
+export interface InsertedEvent {
+  /** occurred_at as stored, i.e. after the clock-skew clamp. */
+  occurredAt: Date;
+}
 
 export interface StoredPayloadHash {
   tenantId: string;
@@ -21,7 +32,20 @@ export class UsageEventsRepository {
   constructor(private readonly prisma: PrismaService) {}
 
   /**
-   * INSERT … ON CONFLICT (id) DO NOTHING. True if the row was inserted.
+   * Run `fn` in one interactive transaction (READ COMMITTED). Used by
+   * UsageRecorder so the event insert, period totals and charge commit or
+   * roll back together.
+   */
+  async transaction<T>(fn: (tx: DbClient) => Promise<T>): Promise<T> {
+    return this.prisma.$transaction(fn, {
+      maxWait: RECORD_TX_MAX_WAIT_MS,
+      timeout: RECORD_TX_TIMEOUT_MS,
+    });
+  }
+
+  /**
+   * INSERT … ON CONFLICT (id) DO NOTHING. The stored occurred_at if the row
+   * was inserted, null if the id already existed.
    *
    * Clock skew is handled here, against the DB clock: received_at = now(),
    * and an occurred_at more than 5 minutes after it is replaced by
@@ -31,8 +55,9 @@ export class UsageEventsRepository {
   async insertIfAbsent(
     event: UsageEvent,
     payloadHash: string,
-  ): Promise<boolean> {
-    const rows = await this.prisma.$queryRaw<Array<{ id: string }>>(
+    db: DbClient = this.prisma,
+  ): Promise<InsertedEvent | null> {
+    const rows = await db.$queryRaw<Array<{ occurred_at: Date }>>(
       Prisma.sql`
         WITH clock AS (
           SELECT
@@ -63,10 +88,10 @@ export class UsageEventsRepository {
           clock.skewed
         FROM clock
         ON CONFLICT (id) DO NOTHING
-        RETURNING id::text AS id
+        RETURNING occurred_at
       `,
     );
-    return rows.length === 1;
+    return rows.length === 1 ? { occurredAt: rows[0].occurred_at } : null;
   }
 
   /**

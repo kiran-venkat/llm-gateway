@@ -44,6 +44,11 @@ export class AppConfigService {
     return this.config.getOrThrow<string>('ADMIN_SECRET');
   }
 
+  /** USD per credit as a decimal string (validated by Joi; default 0.001). */
+  getUsdPerCredit(): string {
+    return this.config.get<string>('USD_PER_CREDIT') ?? '0.001';
+  }
+
   /** True only outside production (enforced by the Joi schema). */
   isMockProviderEnabled(): boolean {
     // Joi converts 'true' to a boolean; accept the raw string as well so the
