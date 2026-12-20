@@ -2,6 +2,8 @@ import { HttpException, HttpStatus } from '@nestjs/common';
 import { Tenant } from '@prisma/client';
 import { CreateTenantDto } from './dto/create-tenant.dto';
 import { UpdateTenantDto } from './dto/update-tenant.dto';
+import { DbClient } from '../billing/db-client';
+import { LedgerService } from '../billing/ledger/ledger.service';
 import { TenantsRepository } from './tenants.repository';
 import { TenantsService } from './tenants.service';
 
@@ -41,10 +43,12 @@ function makeMockRepo(): jest.Mocked<TenantsRepository> {
 describe('TenantsService', () => {
   let service: TenantsService;
   let repo: jest.Mocked<TenantsRepository>;
+  let ledger: { ensureTenantLedger: jest.Mock };
 
   beforeEach(() => {
     repo = makeMockRepo();
-    service = new TenantsService(repo);
+    ledger = { ensureTenantLedger: jest.fn().mockResolvedValue(undefined) };
+    service = new TenantsService(repo, ledger as unknown as LedgerService);
   });
 
   // -------------------------------------------------------------------------
@@ -64,6 +68,18 @@ describe('TenantsService', () => {
       expect(repo.create).toHaveBeenCalledTimes(1);
     });
 
+    it('provisions the tenant ledger inside the creation transaction', async () => {
+      const tenant = makeTenant();
+      repo.create.mockResolvedValue(tenant);
+      await service.create(VALID_DTO);
+
+      const afterCreate = repo.create.mock.calls[0]?.[1];
+      expect(afterCreate).toBeInstanceOf(Function);
+      const tx = {} as DbClient;
+      await afterCreate?.(tx, tenant);
+      expect(ledger.ensureTenantLedger).toHaveBeenCalledWith(TENANT_ID, tx);
+    });
+
     it('passes name, slug, and default plan to repository', async () => {
       repo.create.mockResolvedValue(makeTenant());
       await service.create(VALID_DTO);
@@ -73,6 +89,7 @@ describe('TenantsService', () => {
           slug: 'acme-corp',
           plan: 'free',
         }),
+        expect.any(Function),
       );
     });
 
@@ -81,6 +98,7 @@ describe('TenantsService', () => {
       await service.create({ ...VALID_DTO, monthly_budget_usd: 100 });
       expect(repo.create).toHaveBeenCalledWith(
         expect.objectContaining({ monthlyBudgetUsd: 100 }),
+        expect.any(Function),
       );
     });
 

@@ -2,6 +2,13 @@ import { Injectable } from '@nestjs/common';
 import { Tenant } from '@prisma/client';
 import { PrismaDelegate } from '../../common/repositories/base.repository';
 import { PrismaService } from '../../prisma/prisma.service';
+import { DbClient } from '../billing/db-client';
+
+/** Runs inside the tenant-creation transaction (billing provisioning). */
+export type AfterTenantCreated = (
+  tx: DbClient,
+  tenant: Tenant,
+) => Promise<void>;
 
 /**
  * Repository for the `tenants` table.
@@ -20,7 +27,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 export class TenantsRepository {
   private readonly delegate: PrismaDelegate<Tenant>;
 
-  constructor(prisma: PrismaService) {
+  constructor(private readonly prisma: PrismaService) {
     this.delegate = prisma.tenant as unknown as PrismaDelegate<Tenant>;
   }
 
@@ -32,8 +39,22 @@ export class TenantsRepository {
     return this.delegate.findFirst({ where: { slug } });
   }
 
-  async create(data: Record<string, unknown>): Promise<Tenant> {
-    return this.delegate.create({ data });
+  /**
+   * Insert a tenant. With `afterCreate`, the insert and the callback run in
+   * one transaction (billing slice 5: the tenant's ledger is provisioned
+   * together with the tenant, or neither exists).
+   */
+  async create(
+    data: Record<string, unknown>,
+    afterCreate?: AfterTenantCreated,
+  ): Promise<Tenant> {
+    if (!afterCreate) return this.delegate.create({ data });
+    return this.prisma.$transaction(async (tx) => {
+      const delegate = tx.tenant as unknown as PrismaDelegate<Tenant>;
+      const tenant = await delegate.create({ data });
+      await afterCreate(tx, tenant);
+      return tenant;
+    });
   }
 
   async update(id: string, data: Record<string, unknown>): Promise<Tenant> {
