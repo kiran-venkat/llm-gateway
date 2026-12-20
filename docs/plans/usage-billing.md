@@ -271,8 +271,9 @@ Status legend: ⬜ not started · 🟨 in progress · ✅ done · 🔁 needs fix
 | 2b | Token capture, real adapters: OpenAI/Anthropic/Gemini stream usage + `signal` forwarding (SDKs mocked) | ✅ reviewed (planning chat re-ran tsc, unit 635 + int 39/39); 2026-12-19, branch `feat/billing-s2b-adapter-usage` (local, not pushed; based on `feat/billing-s2a-token-capture`). Real adapters verified with mocked SDKs only (no paid calls). See change log |
 | 3 | Usage events: idempotent metering on every path | ✅ 2026-12-19, branch `feat/billing-s3-usage-events` (local, not pushed; based on `feat/billing-s2b-adapter-usage`). Reviewed: planning chat re-ran tsc, unit 700 + int 59/59, read the migration and recorder. Unit 700 + int 59/59 (×2). See change log |
 | 4 | Rate cards and rating | ✅ 2026-12-20, branch `feat/billing-s4-rating` (local, not pushed; based on `feat/billing-s3-usage-events`). Unit 768 + int 72/72 (×2). Reviewed (planning chat re-ran tsc, unit 768 + int 72/72, read triggers + rating). Fix-up done 2026-12-20 (a new version must re-list every model of the latest version or name it in `remove_models`; append-only timeline): unit 783 + int 76/76 (×2); fix-up reviewed by planning chat. Deviations in change log (base line derived from the rounded total, same-transaction exception in the immutability trigger) |
-| 5 | Double-entry ledger + prepaid wallet (no hot-path wiring) | ✅ 2026-12-20, branch `feat/billing-s5-ledger-wallet` (local, not pushed; based on `feat/billing-s4-rating` incl. its fix-up). Unit 849 + int 104/104 (×2). 500 parallel reserves vs 100 credits: 100 ok / 400 `insufficient_credits` / 0 deadlocks, ×3. Deviations in change log (trigger lock is `FOR NO KEY UPDATE`, extra `ledger_accounts` guard) |
-| 6 | Reserve / settle / release on the hot path | ⬜ |
+| 5 | Double-entry ledger + prepaid wallet (no hot-path wiring) | ✅ 2026-12-20, branch `feat/billing-s5-ledger-wallet` (local, not pushed; based on `feat/billing-s4-rating` incl. its fix-up). Unit 849 + int 104/104 (×2); reviewed (planning chat re-ran tsc, unit 849 + int 104/104, read the triggers). 500 parallel reserves vs 100 credits: 100 ok / 400 `insufficient_credits` / 0 deadlocks, ×3. Deviations in change log (trigger lock is `FOR NO KEY UPDATE`, extra `ledger_accounts` guard) |
+| 6a | Reserve / settle / release on the hot path: all logic (reserve, settle incl. overrun and direct settle, release, sweeper, fail-closed, `max_tokens` injection, 402) + functional tests | ⬜ |
+| 6b | Proof and measurement: 1,000 × 20 concurrency run, replay (I9), kill-switch scenarios, invariant SQL checks, `bench-reserve.ts`, ADR-006, §6 numbers | ⬜ |
 | 7 | Budgets and limits per tenant and per key | ⬜ |
 | 8 | Postpaid: Stripe meters, invoices, webhook inbox | ⬜ |
 | 9 | Reconciliation + drift report + fix | ⬜ |
@@ -919,3 +920,48 @@ Only claim what a script in the repo reproduces. Record results here as slices l
   - Manual check (`llmgateway_billing_dev` recreated, mock only): grant 50 → 201;
     repeat → 200 `replayed: true`, same id; same key with 60 → 409; wallet
     `"50.000000"`; ledger 1 entry; `customer_available` and `grants` = 50000000 µcr.
+- 2026-12-20 (planning review of slice 5): accepted. `FOR NO KEY UPDATE` in the
+  posting trigger is correct (the posting's FK check already holds `FOR KEY
+  SHARE` on the account; `FOR UPDATE` would deadlock). Accepted limitation:
+  the `ledger_accounts` guard allows balance changes at trigger depth ≥ 2, so a
+  future trigger could bypass it; only the posting trigger does that today.
+- 2026-12-20: **slice 6 split into 6a (all logic + functional tests) and 6b
+  (proof and measurement, in a fresh chat so the proof is written by a chat
+  that did not write the code).** Decisions for slice 6 (override §3.1/§5 where
+  they differ):
+  - **Reserve in GatewayService, not a guard.** After validation, routing and a
+    cache miss; before the provider call. A guard runs before validation (the
+    500-on-malformed-body bug) and before routing, so it can't know the
+    resolved model's price. Cache hits take no reservation (charged 0, D12)
+    and no wallet lock.
+  - **Fail closed:** no rate-card price for the resolved model → `422
+    model_not_priced` before the provider call.
+  - Reservation = proven upper bound: prompt bound (UTF-8 bytes + 8/message,
+    D6) and `max_tokens` (request value, else `billing_accounts.default_max_tokens`
+    injected and sent to the provider, D5), priced with the rating functions at
+    the current period totals (non-increasing tiers make that an upper bound),
+    plus 1 µcr per direction for telescoped rounding. Property-tested.
+  - Settle uses the **reservation's** `rate_card_version_id` (§4.4).
+  - **Lock order** in every billing transaction: the tenant's ledger accounts
+    (sorted by id, `FOR NO KEY UPDATE`) → reservation row → budgets (slice 7)
+    → `usage_period_totals`. The settle transaction locks the accounts
+    explicitly first. The sweeper uses the same order.
+  - Settle shapes: A ≤ R, overrun (headroom then `write_off`), A = 0 → release;
+    no reservation or an expired one → direct settle from `customer_available`
+    (headroom, then `write_off`). Zero-amount postings are omitted.
+  - `charge_partial_on_provider_error = false` → `provider_error_midstream` is
+    non-billable with reason `partial_waived`. Disconnects are always charged
+    (D12).
+  - Headers: `X-Credits-Reserved` and `X-Credits-Available` (after the
+    reservation). **`X-Credits-Charged` is dropped:** settle runs after the
+    response, so the charge is not known when headers go out. The charge is
+    visible via the ledger API, keyed by `X-Usage-Event-Id`.
+  - Enforcement is always on (no off switch; a switch is a bypass). Test and
+    dev seeds grant credits. Existing tenants need a grant; this is documented.
+  - Sweeper: `@nestjs/schedule` cron every minute → per expired `held`
+    reservation, one transaction in lock order, `SKIP LOCKED`; status
+    `expired` + release entry. `RESERVATION_TTL_SECONDS` defaults to 900.
+  - I4 is amended: every **billable** charge has exactly one settle journal
+    (`usage_charges.journal_entry_id`, CHECK added `NOT VALID` for pre-slice-6
+    rows).
+
