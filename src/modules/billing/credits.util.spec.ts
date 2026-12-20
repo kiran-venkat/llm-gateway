@@ -2,6 +2,7 @@ import {
   divRoundHalfUp,
   formatCredits,
   formatScaled,
+  parseCredits,
   parseDecimal,
   trimDecimal,
   ucrPer1kFromUsd,
@@ -20,6 +21,18 @@ describe('credits.util', () => {
       expect(() => parseDecimal(value)).toThrow(/plain non-negative decimal/);
     },
   );
+
+  it('parseCredits converts to exact µcr', () => {
+    expect(parseCredits('100')).toBe(100_000_000n);
+    expect(parseCredits('0.000001')).toBe(1n);
+    expect(parseCredits('12.5')).toBe(12_500_000n);
+    expect(parseCredits('1.234567')).toBe(1_234_567n);
+    expect(parseCredits('0')).toBe(0n);
+  });
+
+  it.each(['1.0000001', '-1', '1e3', ''])('parseCredits rejects %p', (v) => {
+    expect(() => parseCredits(v)).toThrow();
+  });
 
   it('divRoundHalfUp', () => {
     expect(divRoundHalfUp(5n, 2n)).toBe(3n);

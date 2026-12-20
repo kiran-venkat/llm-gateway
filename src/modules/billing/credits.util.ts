@@ -78,3 +78,18 @@ export function trimDecimal(value: string): string {
   if (!value.includes('.')) return value;
   return value.replace(/0+$/, '').replace(/\.$/, '');
 }
+
+/**
+ * Credits as a plain decimal string with at most 6 fraction digits → exact
+ * µcr. "100" → 100000000n, "0.000001" → 1n. Rejects signs, exponents and a
+ * 7th decimal (it would not be a whole µcr).
+ */
+export function parseCredits(value: string): bigint {
+  const { digits, scale } = parseDecimal(value);
+  if (scale > CREDIT_DECIMALS) {
+    throw new Error(
+      `credits have at most ${CREDIT_DECIMALS} decimal places: '${value}'`,
+    );
+  }
+  return digits * 10n ** BigInt(CREDIT_DECIMALS - scale);
+}
