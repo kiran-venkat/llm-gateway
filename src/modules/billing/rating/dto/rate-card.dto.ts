@@ -71,11 +71,25 @@ export class RateCardItemDto {
   ucr_per_1k_tokens!: number;
 }
 
+export class ModelRefDto {
+  @ApiProperty({ example: 'mock' })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(50)
+  provider!: string;
+
+  @ApiProperty({ example: 'mock-large' })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(100)
+  model!: string;
+}
+
 export class CreateRateCardVersionDto {
   @ApiProperty({
     example: '2027-01-01T00:00:00.000Z',
     description:
-      'Must be in the future (DB clock). Versions are immutable once effective.',
+      'Must be in the future (DB clock) and later than the latest version. Versions are immutable once effective.',
   })
   @IsISO8601({ strict: true })
   effective_from!: string;
@@ -97,4 +111,17 @@ export class CreateRateCardVersionDto {
   @ValidateNested({ each: true })
   @Type(() => RateCardItemDto)
   items!: RateCardItemDto[];
+
+  @ApiProperty({
+    type: [ModelRefDto],
+    required: false,
+    description:
+      'Models the latest version prices that this version drops on purpose. Every model the latest version prices must be re-listed in items or named here; a dropped model is unknown_model (not billed) once this version is effective.',
+  })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(MAX_VERSION_ITEMS)
+  @ValidateNested({ each: true })
+  @Type(() => ModelRefDto)
+  remove_models?: ModelRefDto[];
 }

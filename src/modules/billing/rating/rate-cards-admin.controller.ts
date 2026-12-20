@@ -67,19 +67,16 @@ export class RateCardsAdminController {
   @ApiOperation({
     summary: 'Schedule a rate-card version',
     description:
-      'effective_from must be in the future. The version number is max + 1. Effective versions are immutable (DB trigger).',
+      'effective_from must be in the future and later than the latest version (an append-only timeline). A version is a complete price list: it must re-list every model the latest version prices, or name it in remove_models. The version number is max + 1. Effective versions are immutable (DB trigger).',
   })
   @ApiParam({ name: 'id', description: 'Rate card UUID' })
   @ApiBody({ type: CreateRateCardVersionDto })
   @ApiResponse({ status: 201, description: 'Version scheduled' })
   @ApiResponse({ status: 404, description: 'Rate card not found' })
   @ApiResponse({
-    status: 409,
-    description: 'A version already starts at that time',
-  })
-  @ApiResponse({
     status: 422,
-    description: 'effective_from not in the future, or invalid tiers',
+    description:
+      'Invalid tiers; effective_from not in the future or not after the latest version; models of the latest version missing (listed in missing_models) and not in remove_models; or a remove_models entry the latest version does not price',
   })
   @Post(':id/versions')
   @HttpCode(HttpStatus.CREATED)

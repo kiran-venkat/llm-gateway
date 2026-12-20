@@ -249,7 +249,7 @@ account → tenant budget period → key budget period → `usage_period_totals`
 
 ### 4.6 Refunds of failed calls
 
-- Automatic: D12. Pre-output failures are released (never charged). Midway provider failures are charged 0 by default, so nothing needs refunding.
+- Automatic: D12. Pre-output failures are released (never charged). Midway failures and disconnects are charged for tokens delivered (D12 as corrected); a tenant with `charge_partial_on_provider_error = false` gets them at 0.
 - Manual: `POST /api/v1/admin/billing/refunds {usage_event_id, amount, reason}` posts a reversing entry against the original settle, capped at the original charge (sum of refunds ≤ charge, checked under lock). Never edits the original.
 
 ### 4.7 Problems you didn't list that will bite
@@ -270,7 +270,7 @@ Status legend: ⬜ not started · 🟨 in progress · ✅ done · 🔁 needs fix
 | 2a | Token capture, gateway side (mock only): stream outcomes, deferred headers, abort on disconnect, failure metering, idempotent `UsageJob`, `test:int` in CI | ✅ reviewed (planning chat re-ran unit 599 + int 39/39); 2026-12-19, branch `feat/billing-s2a-token-capture` (local, not pushed; based on `feat/billing-s1-mock-harness`). CI job unverified until pushed. See change log |
 | 2b | Token capture, real adapters: OpenAI/Anthropic/Gemini stream usage + `signal` forwarding (SDKs mocked) | ✅ reviewed (planning chat re-ran tsc, unit 635 + int 39/39); 2026-12-19, branch `feat/billing-s2b-adapter-usage` (local, not pushed; based on `feat/billing-s2a-token-capture`). Real adapters verified with mocked SDKs only (no paid calls). See change log |
 | 3 | Usage events: idempotent metering on every path | ✅ 2026-12-19, branch `feat/billing-s3-usage-events` (local, not pushed; based on `feat/billing-s2b-adapter-usage`). Reviewed: planning chat re-ran tsc, unit 700 + int 59/59, read the migration and recorder. Unit 700 + int 59/59 (×2). See change log |
-| 4 | Rate cards and rating | ✅ 2026-12-20, branch `feat/billing-s4-rating` (local, not pushed; based on `feat/billing-s3-usage-events`). Unit 768 + int 72/72 (×2). Awaiting planning review. Deviations in change log (base line derived from the rounded total, same-transaction exception in the immutability trigger) |
+| 4 | Rate cards and rating | ✅ 2026-12-20, branch `feat/billing-s4-rating` (local, not pushed; based on `feat/billing-s3-usage-events`). Unit 768 + int 72/72 (×2). Reviewed (planning chat re-ran tsc, unit 768 + int 72/72, read triggers + rating). Fix-up done 2026-12-20 (a new version must re-list every model of the latest version or name it in `remove_models`; append-only timeline): unit 783 + int 76/76 (×2). Deviations in change log (base line derived from the rounded total, same-transaction exception in the immutability trigger) |
 | 5 | Double-entry ledger + prepaid wallet (no hot-path wiring) | ⬜ |
 | 6 | Reserve / settle / release on the hot path | ⬜ |
 | 7 | Budgets and limits per tenant and per key | ⬜ |
@@ -488,7 +488,7 @@ Only claim what a script in the repo reproduces. Record results here as slices l
 | Stream failure metering coverage | % of midway failures/disconnects that yield an event (target 100%), exact vs estimated split | — |
 | Drift detection | `inject-drift.ts`: detection rate per drift type, false positives on clean data, time for 100k events | — |
 | Stripe sync accuracy | Σ meter quantity vs Σ ledger revenue per period (fake + one real test-mode run) | — |
-| Test count | before/after; unit vs integration vs concurrency | 514 unit before · after slice 1: 556 unit (39 suites) + 30 integration (3 suites) · after slice 2a: 599 unit (39 suites) + 39 integration (4 suites) · after slice 2b: 635 unit (40 suites, 3 skipped) + 39 integration (4 suites) · after slice 3: 700 unit (44 suites, 3 skipped) + 59 integration (5 suites, incl. a 200-concurrent-request run) · after slice 4: 768 unit (49 suites, 3 skipped; incl. a 600-case seeded property test of telescoped rating) + 72 integration (6 suites, incl. 100 concurrent `record()` calls across tier boundaries) |
+| Test count | before/after; unit vs integration vs concurrency | 514 unit before · after slice 1: 556 unit (39 suites) + 30 integration (3 suites) · after slice 2a: 599 unit (39 suites) + 39 integration (4 suites) · after slice 2b: 635 unit (40 suites, 3 skipped) + 39 integration (4 suites) · after slice 3: 700 unit (44 suites, 3 skipped) + 59 integration (5 suites, incl. a 200-concurrent-request run) · after slice 4: 768 unit (49 suites, 3 skipped; incl. a 600-case seeded property test of telescoped rating) + 72 integration (6 suites, incl. 100 concurrent `record()` calls across tier boundaries) · after the slice 4 fix-up: 783 unit (50 suites, 3 skipped) + 76 integration (6 suites) |
 
 ---
 
@@ -774,4 +774,65 @@ Only claim what a script in the repo reproduces. Record results here as slices l
   - Manual check (`llmgateway_billing_dev` recreated, mock only): 5 calls on v1,
     version 2 scheduled 4s ahead through the admin API, 5 calls on v2 → 10 events,
     10 charges, totals = billable tokens only.
+- 2026-12-20 (planning review of slice 4): accepted, with one fix-up.
+  - **The planning chat's slice 4 maths was wrong** and the build chat caught it:
+    telescoping `ceilBase` and `ceilTotal` separately can give a −1 µcr markup
+    line. Adopted design: the total telescopes on `C(T) = ceilTotal(T)`; base
+    line `= floor(C·10000/(10000+m))`, markup `= C − base`. Both are
+    non-decreasing in T, so every line is ≥ 0. Σ total is exact; Σ base is
+    within 1 µcr of `ceilBase(S)`. The base line is defined as "the pre-markup
+    part of the rounded total".
+  - **Fix-up (same slice):** a version is a complete price list, so a version
+    that omits a model silently made it `unknown_model` on the default card,
+    i.e. free (the slice 4 manual run did exactly this to mock-large). The versions
+    API now rejects (422) a version that omits any model priced in the card's
+    latest version unless it is listed in `remove_models`, and requires
+    `effective_from` after the latest version's (append-only timeline).
+  - Accepted limitation: the xmin exception lets a DB-level actor who updated a
+    future version in the same transaction move it into the past. History
+    (already-effective versions) cannot be rewritten; the API can't do it.
+  - **Slice 6 must fail closed:** reserve rejects a call to an unpriced model
+    (no rate card item) with a clear 4xx before the provider is called.
+    `unknown_model` charges stay only as a recon signal for events that slip
+    through (e.g. a version change between reserve and settle cannot cause
+    this, because settle uses the reservation's version).
+  - Slice 6 lock order inside `record()`: wallet accounts → budgets →
+    `usage_period_totals` (today slice 4 locks totals first; slice 6 must
+    move the ledger step ahead of the totals upsert, per §4.3).
+  - Prisma does not model the single-default partial index; the repo uses
+    `migrate deploy` only. A `prisma migrate dev` would drop it.
+- 2026-12-20 (build chat, slice 4 fix-up): done on `feat/billing-s4-rating`.
+  Unit 783 + int 76/76 (×2). The check is `checkVersionTimeline`
+  (`billing/rating/version-timeline.ts`, pure) run as a guard inside
+  `RateCardRepository.createVersion`'s transaction, after the card row
+  `FOR UPDATE` and the future check. Manual run: a v2 without mock-large → 422
+  naming it; v2 with mock-large → mock-large after T billed on v2. Deviations:
+  - "Latest" = greatest `effective_from` (= highest version number, now that
+    the timeline is append-only).
+  - The equal-`effective_from` 409 (`rate_card_version_exists`) is gone: an equal
+    `effective_from` is "not later than the latest" → 422 like an earlier one. The
+    unique index stays as a backstop. Two concurrent creates at the same time:
+    one 201, one 422.
+  - A `remove_models` entry that is also priced in `items` → 422 (contradictory).
+    On a card with no versions, any `remove_models` entry → 422.
+  - The 422 body adds `missing_models: [{provider, model}]` (machine-readable)
+    next to `message`. All problems are reported together.
+  - Removal is per (provider, model), both directions. Dropping only one
+    direction is already rejected by the both-directions rule.
+- 2026-12-20: decisions for **slice 5**:
+  - **Account balances are maintained by a trigger on `ledger_postings` INSERT**
+    (not by `LedgerService` UPDATEs), so I2 holds even for raw SQL. The same
+    trigger rejects a posting whose account belongs to another tenant than
+    the entry. `LedgerService` inserts postings sorted by account id, which
+    fixes the lock order. The CHECK on `ledger_accounts` then makes
+    overspend a constraint violation, mapped to a typed `InsufficientCredits` error.
+  - Sign convention: posting `amount` + = debit, − = credit; balance is in
+    the account's normal-side orientation (`customer_available`,
+    `customer_reserved`, `revenue_usage` are credit-normal; `grants`,
+    `accounts_receivable`, `stripe_cash`, `write_off`, `refunds` debit-normal).
+  - Deferred constraint triggers: every entry balances to 0 and has ≥ 2 postings.
+  - Provisioning is idempotent (`ensureTenantLedger`): run by the migration
+    backfill, on tenant creation, and lazily on grant/wallet reads.
+  - Grant replay with the same key returns the original entry; same key with a
+    different amount or tenant → 409.
 
