@@ -646,6 +646,34 @@ created them; new prices are a new future version via
 list, so a new version must re-list every priced model or name it in
 remove_models (else 422), and must start after the card's latest version. Customer prices live only in rate cards; `model_pricing` stays COGS.
 
+### Ledger balances are maintained by a posting trigger; LedgerService is the only writer; postings sorted by account id
+
+Date: Billing slice 5
+Reason: Overspend must be impossible even for code that bypasses the
+service, so the database holds the invariants. `ledger_accounts.balance`
+(BIGINT µcr, normal-side orientation; postings are + debit, − credit) is
+changed ONLY by the AFTER INSERT trigger on `ledger_postings`, which locks
+the account row, rejects a posting to another tenant's account, raises
+`check_violation` if `balance >= min_balance` would break, then updates
+balance and version. A guard trigger rejects any other UPDATE of balance
+or version. Deferred constraint triggers reject at COMMIT any entry that
+does not sum to 0 or has fewer than 2 postings; `journal_entries` and
+`ledger_postings` are append-only. `LedgerService.post(tx | null, …)`
+(`billing/ledger/`) is the only writer: it is idempotent on
+`idempotency_key` (same request hash → replay, else 409), inserts the
+postings of an entry in one INSERT **sorted by account id** (the trigger
+locks in that order, so concurrent entries on one tenant cannot deadlock),
+and maps the min_balance violation to `InsufficientCreditsError` (402) and
+deadlocks/timeouts to `LedgerContentionError` (503, retryable, no silent
+retry). The trigger's lock is `FOR NO KEY UPDATE`, never `FOR UPDATE`: the
+posting's FK check holds `FOR KEY SHARE` on the same account row, and
+`FOR UPDATE` against that deadlocks under concurrency. Tenants get a
+billing account + 8 ledger accounts in the tenant-creation transaction
+(`ensureTenantLedger`, idempotent; also lazily on grant and wallet reads).
+Do not write balances anywhere else, do not UPDATE/DELETE journal rows
+(corrections are new entries), and do not change the posting sort or the
+lock mode.
+
 ## Current Phase
 
 V1 COMPLETE (T01–T56). V2 IN PROGRESS.
