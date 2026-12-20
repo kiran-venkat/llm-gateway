@@ -18,6 +18,7 @@ const QUEUE_NAMES = [
   'cache',
   'daily-close',
   'billing-settle',
+  'reservation-sweep',
 ] as const;
 
 export interface TestApp {
@@ -34,6 +35,8 @@ export interface TestApp {
 export interface BootOptions {
   /** Override MOCK_PROVIDER_ENABLED for this app only. */
   mockEnabled?: boolean;
+  /** Override RESERVATION_TTL_SECONDS for this app only (sweeper tests). */
+  reservationTtlSeconds?: number;
 }
 
 /**
@@ -44,11 +47,18 @@ export interface BootOptions {
 export async function bootApp(options: BootOptions = {}): Promise<TestApp> {
   let builder = Test.createTestingModule({ imports: [AppModule] });
 
-  if (options.mockEnabled !== undefined) {
+  if (
+    options.mockEnabled !== undefined ||
+    options.reservationTtlSeconds !== undefined
+  ) {
     const mockEnabled = options.mockEnabled;
+    const ttl = options.reservationTtlSeconds;
     class OverriddenConfig extends AppConfigService {
       isMockProviderEnabled(): boolean {
-        return mockEnabled;
+        return mockEnabled ?? super.isMockProviderEnabled();
+      }
+      getReservationTtlSeconds(): number {
+        return ttl ?? super.getReservationTtlSeconds();
       }
     }
     builder = builder.overrideProvider(AppConfigService).useFactory({
@@ -67,6 +77,7 @@ export async function bootApp(options: BootOptions = {}): Promise<TestApp> {
   await app.init();
 
   const redis = app.get<Redis>(getRedisConnectionToken());
+  const prisma = app.get(PrismaService);
   const queues = QUEUE_NAMES.map((name) => app.get<Queue>(getQueueToken(name)));
 
   return {
@@ -75,12 +86,39 @@ export async function bootApp(options: BootOptions = {}): Promise<TestApp> {
     prisma: app.get(PrismaService),
     redis,
     async drainQueues(timeoutMs = 10_000) {
-      await waitFor(async () => {
-        const counts = await Promise.all(queues.map((q) => q.getJobCounts()));
-        return counts.every(
-          (c) => c.waiting === 0 && c.active === 0 && c.delayed === 0,
+      try {
+        await waitFor(async () => {
+          const counts = await Promise.all(queues.map((q) => q.getJobCounts()));
+          const queuesIdle = counts.every(
+            (c) => c.waiting === 0 && c.active === 0 && c.delayed === 0,
+          );
+          if (!queuesIdle) return false;
+          // Inline record() calls run after the response without a Bull job,
+          // so also wait for no other backend to be mid-query or mid-transaction.
+          const [{ busy }] = await prisma.$queryRawUnsafe<
+            Array<{ busy: bigint }>
+          >(
+            `SELECT count(*)::bigint AS busy FROM pg_stat_activity
+             WHERE datname = current_database() AND state <> 'idle'
+               AND pid <> pg_backend_pid()`,
+          );
+          return busy === BigInt(0);
+        }, timeoutMs);
+      } catch (err: unknown) {
+        const counts = await Promise.all(
+          queues.map(async (q) => [q.name, await q.getJobCounts()]),
         );
-      }, timeoutMs);
+        const reason = err instanceof Error ? err.message : String(err);
+        const activity = await prisma.$queryRawUnsafe<unknown[]>(
+          `SELECT pid, state, wait_event_type, wait_event,
+                  left(query, 160) AS query
+           FROM pg_stat_activity
+           WHERE datname = current_database() AND state <> 'idle' AND pid <> pg_backend_pid()`,
+        );
+        throw new Error(
+          `${reason}; queues: ${JSON.stringify(counts)}; activity: ${JSON.stringify(activity, (_k, v) => (typeof v === 'bigint' ? v.toString() : v))}`,
+        );
+      }
     },
     async close() {
       await app.close();

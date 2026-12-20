@@ -6,6 +6,8 @@ export const NON_BILLABLE_REASONS = [
   'cache_hit',
   'unknown_model',
   'zero_tokens',
+  'partial_waived',
+  'zero_amount',
 ] as const;
 export type NonBillableReason = (typeof NON_BILLABLE_REASONS)[number];
 
@@ -30,6 +32,26 @@ export function nonBillableReasonFor(
     case 'client_disconnected':
       return promptTokens + completionTokens > 0 ? null : 'zero_tokens';
   }
+}
+
+/**
+ * The non-billable reason for an event under the tenant's policy (plan §8,
+ * 6a). partial_waived: a midstream provider error the tenant does not pay
+ * for (billing_accounts.charge_partial_on_provider_error = false). Disconnects
+ * are never waived (D12). null if the event may be billed.
+ */
+export function chargeBlockReason(
+  outcome: UsageOutcome,
+  promptTokens: number,
+  completionTokens: number,
+  chargePartialOnProviderError: boolean,
+): NonBillableReason | null {
+  const reason = nonBillableReasonFor(outcome, promptTokens, completionTokens);
+  if (reason !== null) return reason;
+  if (outcome === 'provider_error_midstream' && !chargePartialOnProviderError) {
+    return 'partial_waived';
+  }
+  return null;
 }
 
 /** Billing period of an event: the UTC calendar month of its occurred_at. */

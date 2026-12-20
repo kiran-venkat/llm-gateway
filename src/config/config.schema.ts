@@ -47,6 +47,14 @@ export const configValidationSchema = Joi.object({
       'string.pattern.name': 'USD_PER_CREDIT must be greater than 0',
     }),
 
+  // Billing (slice 6a): how long a reservation may stay held before the
+  // sweeper releases it. Must exceed the longest request the gateway serves.
+  RESERVATION_TTL_SECONDS: Joi.number()
+    .integer()
+    .min(1)
+    .max(86_400)
+    .default(900),
+
   // Free, offline `mock` LLM provider for tests and demos. Must never be
   // enabled in production: startup fails if it is.
   MOCK_PROVIDER_ENABLED: Joi.boolean()

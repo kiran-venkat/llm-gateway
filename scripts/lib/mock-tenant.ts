@@ -1,6 +1,11 @@
 import { PrismaClient } from '@prisma/client';
 import { randomBytes } from 'crypto';
 import { encrypt } from '../../src/common/utils/encryption.util';
+import { PrismaService } from '../../src/prisma/prisma.service';
+import { parseCredits } from '../../src/modules/billing/credits.util';
+import { grantPostings } from '../../src/modules/billing/ledger/journal-shapes';
+import { LedgerService } from '../../src/modules/billing/ledger/ledger.service';
+import { LedgerRepository } from '../../src/modules/billing/ledger/ledger.repository';
 import { hashApiKey } from '../../src/common/utils/hash.util';
 
 /**
@@ -119,4 +124,43 @@ const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
 
 export function isLocalHost(host: string): boolean {
   return LOCAL_HOSTS.has(host);
+}
+
+/** Credits granted to the mock tenant by the dev seed and the test seed. */
+export const MOCK_SEED_CREDITS = '1000';
+/**
+ * The mock tenant's default max_tokens (billing_accounts.default_max_tokens).
+ * The schema default is 4096; the mock tenant keeps the mock's old completion
+ * length of 50 tokens so mock responses stay small and deterministic.
+ */
+export const MOCK_DEFAULT_MAX_TOKENS = 50;
+
+/**
+ * Billing for the mock tenant: ledger accounts provisioned, the default
+ * max_tokens set, and credits granted. Idempotent: the grant key is per
+ * tenant, so a re-run replays the same entry. Pass credits = null to skip the
+ * grant (and all billing setup).
+ */
+export async function seedMockBilling(
+  prisma: PrismaClient,
+  tenantId: string,
+  credits: string | null = MOCK_SEED_CREDITS,
+): Promise<void> {
+  if (credits === null) return;
+  // Same LedgerService the server uses; the Nest DI is not needed here.
+  const ledger = new LedgerService(
+    new LedgerRepository(prisma as unknown as PrismaService),
+  );
+  await ledger.ensureTenantLedger(tenantId);
+  await prisma.billingAccount.update({
+    where: { tenantId },
+    data: { defaultMaxTokens: MOCK_DEFAULT_MAX_TOKENS },
+  });
+  await ledger.post(null, {
+    tenantId,
+    kind: 'grant',
+    idempotencyKey: `grant:seed:${tenantId}`,
+    postings: grantPostings(parseCredits(credits)),
+    memo: 'mock tenant seed credits',
+  });
 }

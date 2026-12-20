@@ -96,6 +96,7 @@ const mockDecision = {
 const COMPLETE_RESULT = {
   response: mockProviderResponse,
   decision: mockDecision,
+  credits: { reserved: '1.000000', available: '9.000000' },
   usageEventId: 'evt-test-001',
   durationMs: 123,
   costUsd: 0.00005,

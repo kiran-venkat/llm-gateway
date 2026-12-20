@@ -1,3 +1,4 @@
+import { seedDefaultRateCard } from '../../scripts/seed-rate-card';
 import { randomUUID } from 'crypto';
 import * as http from 'http';
 import { AddressInfo } from 'net';
@@ -137,8 +138,10 @@ describe('Usage events: idempotent metering (slice 3)', () => {
         model: MODEL,
         inputCostPer1kTokens: 0.001,
         outputCostPer1kTokens: 0.002,
+        validFrom: new Date('2026-01-01T00:00:00.000Z'),
       },
     });
+    await seedDefaultRateCard(t.prisma, { markupBps: 2000 });
     await t.app.get(CostCalculatorService).refreshPricing();
   });
 
@@ -346,10 +349,14 @@ describe('Usage events: idempotent metering (slice 3)', () => {
       expect(await eventCount()).toBe(2);
     });
 
-    it('gateway error before the provider call (no provider config) → 0-token provider_error_before_output', async () => {
-      // gpt-* routes to openai, which this tenant has not configured.
+    it('gateway error after the reservation (no provider key) → 0-token provider_error_before_output', async () => {
+      // The mock tenant's provider config is removed, so the key lookup fails
+      // after the reservation: metered, and settle releases the reservation.
+      await t.prisma.providerConfig.deleteMany({
+        where: { tenantId: tenant.tenantId, provider: 'mock' },
+      });
       const res = await post({
-        model: 'gpt-4o-mini',
+        model: MODEL,
         messages: [{ role: 'user', content: prompt() }],
       });
       expect(res.status).toBeGreaterThanOrEqual(400);
@@ -360,9 +367,25 @@ describe('Usage events: idempotent metering (slice 3)', () => {
         promptTokens: 0,
         completionTokens: 0,
         usageSource: 'none',
-        requestedModel: 'gpt-4o-mini',
+        requestedModel: MODEL,
       });
       expect(await eventCount()).toBe(1);
+    });
+
+    it('an unpriced model is refused with 422 before any provider call, and is not metered', async () => {
+      // gpt-* routes to openai, which has no price on this tenant's card.
+      const res = await post({
+        model: 'gpt-4o-mini',
+        messages: [{ role: 'user', content: prompt() }],
+      });
+      expect(res.status).toBe(422);
+      expect(res.body).toMatchObject({
+        error: 'model_not_priced',
+        provider: 'openai',
+        model: 'gpt-4o-mini',
+      });
+      await new Promise((r) => setTimeout(r, 300));
+      expect(await eventCount()).toBe(0);
     });
 
     it('requests rejected by guards or validation are not metered', async () => {

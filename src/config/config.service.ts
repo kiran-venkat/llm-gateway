@@ -49,6 +49,11 @@ export class AppConfigService {
     return this.config.get<string>('USD_PER_CREDIT') ?? '0.001';
   }
 
+  /** Seconds a reservation stays held before the sweeper expires it (default 900). */
+  getReservationTtlSeconds(): number {
+    return this.config.get<number>('RESERVATION_TTL_SECONDS') ?? 900;
+  }
+
   /** True only outside production (enforced by the Joi schema). */
   isMockProviderEnabled(): boolean {
     // Joi converts 'true' to a boolean; accept the raw string as well so the

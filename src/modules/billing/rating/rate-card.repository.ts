@@ -18,6 +18,13 @@ export interface EffectivePrice {
   output: Tier[];
 }
 
+/** The tiers and markup of one version for one (provider, model). */
+export interface VersionPrice {
+  markupBps: number;
+  input: Tier[];
+  output: Tier[];
+}
+
 export interface RateCardRow {
   id: string;
   tenantId: string | null;
@@ -129,6 +136,46 @@ export class RateCardRepository {
       if (price) return price;
     }
     return null;
+  }
+
+  /**
+   * The price of one specific version for (provider, model), for a
+   * reservation that was priced at reserve time (plan §4.4). Null if that
+   * version does not price the model in both directions.
+   */
+  async findVersionPrice(
+    db: DbClient,
+    versionId: string,
+    provider: string,
+    model: string,
+  ): Promise<VersionPrice | null> {
+    const rows = await db.$queryRaw<
+      Array<{
+        markup_bps: number;
+        direction: Direction;
+        tier_start_tokens: bigint;
+        ucr_per_1k_tokens: bigint;
+      }>
+    >(Prisma.sql`
+      SELECT v.markup_bps, i.direction, i.tier_start_tokens, i.ucr_per_1k_tokens
+      FROM rate_card_versions v
+      JOIN rate_card_items i ON i.version_id = v.id
+      WHERE v.id = ${versionId}::uuid
+        AND i.provider = ${provider} AND i.model = ${model}
+      ORDER BY i.direction, i.tier_start_tokens
+    `);
+    if (rows.length === 0) return null;
+    const tiersFor = (direction: Direction): Tier[] =>
+      rows
+        .filter((r) => r.direction === direction)
+        .map((r) => ({
+          startTokens: r.tier_start_tokens,
+          ucrPer1k: r.ucr_per_1k_tokens,
+        }));
+    const input = tiersFor('input');
+    const output = tiersFor('output');
+    if (input.length === 0 || output.length === 0) return null;
+    return { markupBps: rows[0].markup_bps, input, output };
   }
 
   /**

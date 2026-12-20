@@ -11,6 +11,7 @@ import { resetDb } from './helpers/db';
 import { bootApp, TestApp } from './helpers/app';
 import { flushRedis } from './helpers/redis';
 import { seedMockTenant, SeededMockTenant } from './helpers/seed';
+import { seedDefaultRateCard } from '../../scripts/seed-rate-card';
 import { bufferText, deltaContents, parseSse } from './helpers/sse';
 import { waitFor } from './helpers/wait';
 
@@ -86,9 +87,11 @@ describe('Token capture and failure metering (slice 2a)', () => {
         model: MODEL,
         inputCostPer1kTokens: 0.001,
         outputCostPer1kTokens: 0.002,
+        validFrom: new Date('2026-01-01T00:00:00.000Z'),
       },
     });
     await t.app.get(CostCalculatorService).refreshPricing();
+    await seedDefaultRateCard(t.prisma, { markupBps: 2000 });
   }
 
   beforeAll(async () => {

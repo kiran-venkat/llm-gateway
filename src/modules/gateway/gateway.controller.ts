@@ -42,6 +42,11 @@ function isGatewayError(err: unknown): err is GatewayError {
 }
 
 function handleError(err: unknown, logger: Logger): never {
+  // Typed billing rejections (402 insufficient_credits, 422 model_not_priced)
+  // carry their own structured body and status.
+  if (err instanceof HttpException) {
+    throw err;
+  }
   if (err instanceof ProviderNotFoundError) {
     throw new HttpException(err.message, HttpStatus.NOT_FOUND);
   }
@@ -112,7 +117,16 @@ export class GatewayController {
     description: 'Successful completion or SSE stream',
   })
   @ApiResponse({ status: 401, description: 'Invalid or missing API key' })
-  @ApiResponse({ status: 402, description: 'Monthly budget limit exceeded' })
+  @ApiResponse({
+    status: 402,
+    description:
+      'insufficient_credits: the wallet cannot cover the reservation. Not metered; no provider call',
+  })
+  @ApiResponse({
+    status: 422,
+    description:
+      'model_not_priced: no price for the resolved model. Not metered; no provider call',
+  })
   @ApiResponse({ status: 429, description: 'Rate limit exceeded (RPM or TPM)' })
   @Post()
   async chatCompletion(
@@ -211,6 +225,8 @@ export class GatewayController {
       res!.setHeader('X-Gateway-Rule-Id', decision.ruleId);
     }
     applyRateLimitHeaders(res!, req.rateLimit);
+    res!.setHeader('X-Credits-Reserved', result!.credits.reserved);
+    res!.setHeader('X-Credits-Available', result!.credits.available);
     res!.json(payload);
   }
 }

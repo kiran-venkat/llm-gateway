@@ -11,6 +11,7 @@ import { isGatewayError } from '../../common/dto/gateway-error.dto';
 import { RoutingDecision } from '../../common/interfaces/routing-decision.interface';
 import { RouterService, RouterRequest } from '../router/router.service';
 import { AdapterRegistry } from '../providers/registry/adapter.registry';
+import { IProviderAdapter } from '../../common/interfaces/provider-adapter.interface';
 import { ProviderConfigsRepository } from '../providers/provider-configs.repository';
 import {
   StreamOutcome,
@@ -31,6 +32,11 @@ import {
   toUsdMicros,
 } from '../billing/metering/usage-event.mapping';
 import { UsageOutcome } from '../billing/metering/usage-event.types';
+import {
+  ReservationService,
+  Reservation,
+} from '../billing/reservations/reservation.service';
+import { formatCredits } from '../billing/credits.util';
 
 /** requests.status for each way a stream can end. */
 export const STREAM_OUTCOME_STATUS: Record<
@@ -54,6 +60,21 @@ export interface GatewayCompleteResult {
   usageEventId: string;
   durationMs: number;
   costUsd: number;
+  /** Credit strings for X-Credits-Reserved / X-Credits-Available. */
+  credits: CreditHeaders;
+}
+
+/** The two credit headers set on a successful gateway response. */
+export interface CreditHeaders {
+  reserved: string;
+  available: string;
+}
+
+function creditHeaders(reservation: Reservation): CreditHeaders {
+  return {
+    reserved: formatCredits(reservation.amountUcr),
+    available: formatCredits(reservation.availableUcr),
+  };
 }
 
 /** The ids RequestIdMiddleware stamped on the request. */
@@ -89,22 +110,22 @@ export class GatewayService {
     @InjectQueue('cache') private readonly cacheQueue: Queue,
     private readonly costCalculator: CostCalculatorService,
     private readonly usageRecorder: UsageRecorder,
+    private readonly reservations: ReservationService,
   ) {}
 
   /**
-   * Routing, provider key and adapter lookup. A failure here (routing error,
-   * no provider configured, decrypt failure, unknown provider) happens after
-   * auth but before any provider call: it is metered as
+   * Routing and adapter lookup, before any reservation or provider call. A
+   * failure here (routing error, unregistered provider) is metered as
    * provider_error_before_output with 0 tokens, then rethrown.
    */
-  private async resolveAdapter(
+  private async route(
     dto: ChatCompletionRequestDto,
     ctx: AuthContext,
     meter: MeterContext,
     xProvider?: string,
     xTag?: string,
     precomputedDecision?: RoutingDecision,
-  ) {
+  ): Promise<{ decision: RoutingDecision; adapter: IProviderAdapter }> {
     let decision = precomputedDecision;
     try {
       decision ??= await this.routerService.resolve(
@@ -120,12 +141,8 @@ export class GatewayService {
         } satisfies RouterRequest,
         ctx.tenantId,
       );
-      const apiKey = await this.providerConfigsRepo.getDecryptedApiKey(
-        ctx.tenantId,
-        decision.provider,
-      );
       const adapter = this.adapterRegistry.get(decision.provider);
-      return { decision, apiKey, adapter };
+      return { decision, adapter };
     } catch (err: unknown) {
       this.recordUsageEvent(
         meter,
@@ -133,6 +150,32 @@ export class GatewayService {
           provider: decision?.provider ?? 'unknown',
           model: decision?.model ?? dto.model,
         },
+        'provider_error_before_output',
+        preOutputFailureTokens(0),
+        0,
+      );
+      throw err;
+    }
+  }
+
+  /**
+   * Provider key lookup, after the reservation. A decrypt failure is metered
+   * as provider_error_before_output, so settle releases the reservation.
+   */
+  private async apiKeyFor(
+    decision: RoutingDecision,
+    ctx: AuthContext,
+    meter: MeterContext,
+  ): Promise<string> {
+    try {
+      return await this.providerConfigsRepo.getDecryptedApiKey(
+        ctx.tenantId,
+        decision.provider,
+      );
+    } catch (err: unknown) {
+      this.recordUsageEvent(
+        meter,
+        decision,
         'provider_error_before_output',
         preOutputFailureTokens(0),
         0,
@@ -204,11 +247,13 @@ export class GatewayService {
     ctx: AuthContext,
     model: string,
     stream: boolean,
+    maxTokens: number,
   ): GatewayRequest {
     return {
       model,
       messages: dto.messages,
-      maxTokens: dto.max_tokens,
+      // The reserved max_tokens: the request's own, or the tenant default (D5).
+      maxTokens,
       temperature: dto.temperature,
       stream,
       tenantId: ctx.tenantId,
@@ -281,7 +326,7 @@ export class GatewayService {
       occurredAt: new Date(startMs),
     };
 
-    const { decision, apiKey, adapter } = await this.resolveAdapter(
+    const { decision, adapter } = await this.route(
       dto,
       ctx,
       meter,
@@ -289,11 +334,24 @@ export class GatewayService {
       xTag,
       precomputedDecision,
     );
+    // Reserve before the provider call (plan 6a). 402 / 422 are not metered.
+    const reservation = await this.reservations.reserve({
+      tenantId: ctx.tenantId,
+      apiKeyId: ctx.apiKeyId,
+      usageEventId: ids.usageEventId,
+      provider: decision.provider,
+      model: decision.model,
+      messages: dto.messages,
+      maxTokens: dto.max_tokens,
+      at: meter.occurredAt,
+    });
+    const apiKey = await this.apiKeyFor(decision, ctx, meter);
     const gatewayRequest = this.buildGatewayRequest(
       dto,
       ctx,
       decision.model,
       false,
+      reservation.maxOutputTokens,
     );
     let response: GatewayResponse;
     try {
@@ -412,6 +470,7 @@ export class GatewayService {
       usageEventId: ids.usageEventId,
       durationMs,
       costUsd,
+      credits: creditHeaders(reservation),
     };
   }
 
@@ -445,7 +504,7 @@ export class GatewayService {
       stream: true,
       occurredAt: new Date(),
     };
-    const { decision, apiKey, adapter } = await this.resolveAdapter(
+    const { decision, adapter } = await this.route(
       dto,
       ctx,
       meter,
@@ -453,19 +512,35 @@ export class GatewayService {
       xTag,
       precomputedDecision,
     );
+    // Reserve before the provider call (plan 6a). 402 / 422 are not metered.
+    const reservation = await this.reservations.reserve({
+      tenantId: ctx.tenantId,
+      apiKeyId: ctx.apiKeyId,
+      usageEventId: ids.usageEventId,
+      provider: decision.provider,
+      model: decision.model,
+      messages: dto.messages,
+      maxTokens: dto.max_tokens,
+      at: meter.occurredAt,
+    });
+    const apiKey = await this.apiKeyFor(decision, ctx, meter);
 
-    // Middleware already set X-Request-Id; set routing headers before flushHeaders()
+    // Middleware already set X-Request-Id; set routing and credit headers before flushHeaders()
     response.setHeader('X-Gateway-Provider', decision.provider);
     response.setHeader('X-Gateway-Model', decision.model);
     if (decision.ruleId) {
       response.setHeader('X-Gateway-Rule-Id', decision.ruleId);
     }
+    const credits = creditHeaders(reservation);
+    response.setHeader('X-Credits-Reserved', credits.reserved);
+    response.setHeader('X-Credits-Available', credits.available);
 
     const gatewayRequest = this.buildGatewayRequest(
       dto,
       ctx,
       decision.model,
       true,
+      reservation.maxOutputTokens,
     );
     // Aborted by StreamService when the client disconnects.
     const abortController = new AbortController();

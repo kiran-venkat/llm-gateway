@@ -26,6 +26,8 @@ export interface NewCharge {
   totalUcr: bigint;
   billable: boolean;
   nonBillableReason: NonBillableReason | null;
+  /** The settle journal of a billable charge (null when non-billable). */
+  journalEntryId: string | null;
 }
 
 /**
@@ -72,19 +74,40 @@ export class UsageChargesRepository {
     };
   }
 
+  /**
+   * Current period totals WITHOUT a row lock (reservation pricing, plan 6a):
+   * zero when the period has no row yet. Totals only grow, so a bound priced
+   * on these never exceeds the settle-time charge.
+   */
+  async periodTotals(db: DbClient, key: PeriodKey): Promise<PeriodBefore> {
+    const rows = await db.$queryRaw<
+      Array<{ input_tokens: bigint; output_tokens: bigint }>
+    >(Prisma.sql`
+      SELECT input_tokens, output_tokens FROM usage_period_totals
+      WHERE tenant_id = ${key.tenantId}::uuid
+        AND period_start = ${key.periodStart}::timestamptz
+        AND provider = ${key.provider} AND model = ${key.model}
+    `);
+    return {
+      inputBefore: rows[0]?.input_tokens ?? 0n,
+      outputBefore: rows[0]?.output_tokens ?? 0n,
+    };
+  }
+
   /** usage_charges is append-only and keyed by the event: one per event. */
   async insertCharge(db: DbClient, charge: NewCharge): Promise<void> {
     await db.$executeRaw(Prisma.sql`
       INSERT INTO usage_charges (
         usage_event_id, tenant_id, rate_card_version_id, period_start,
         input_ucr, output_ucr, markup_ucr, total_ucr,
-        billable, non_billable_reason
+        billable, non_billable_reason, journal_entry_id
       ) VALUES (
         ${charge.usageEventId}::uuid, ${charge.tenantId}::uuid,
         ${charge.rateCardVersionId}::uuid, ${charge.periodStart}::timestamptz,
         ${charge.inputUcr}::bigint, ${charge.outputUcr}::bigint,
         ${charge.markupUcr}::bigint, ${charge.totalUcr}::bigint,
-        ${charge.billable}, ${charge.nonBillableReason}
+        ${charge.billable}, ${charge.nonBillableReason},
+        ${charge.journalEntryId}::uuid
       )
     `);
   }
