@@ -35,6 +35,18 @@ export const configValidationSchema = Joi.object({
 
   ADMIN_SECRET: Joi.string().min(8).required(),
 
+  // Billing (D2): USD value of one credit, the only global conversion. A
+  // decimal STRING so prices are derived without floats. Default 0.001.
+  USD_PER_CREDIT: Joi.string()
+    .pattern(/^\d+(\.\d+)?$/)
+    .pattern(/[1-9]/, { name: 'non-zero' })
+    .default('0.001')
+    .messages({
+      'string.pattern.base':
+        'USD_PER_CREDIT must be a plain decimal such as 0.001',
+      'string.pattern.name': 'USD_PER_CREDIT must be greater than 0',
+    }),
+
   // Free, offline `mock` LLM provider for tests and demos. Must never be
   // enabled in production: startup fails if it is.
   MOCK_PROVIDER_ENABLED: Joi.boolean()

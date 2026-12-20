@@ -22,6 +22,6 @@
       "@modules/*": ["src/modules/*"]
     }
   },
-  "include": ["src/**/*", "test/**/*", "scripts/seed-mock.ts", "scripts/lib/**/*"],
+  "include": ["src/**/*", "test/**/*", "scripts/seed-mock.ts", "scripts/seed-rate-card.ts", "scripts/lib/**/*"],
   "exclude": ["node_modules", "dist", "dashboard", "spikes"]
 }

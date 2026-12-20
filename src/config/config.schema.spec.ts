@@ -193,6 +193,34 @@ describe('configValidationSchema', () => {
   });
 
   // -------------------------------------------------------------------------
+  // USD_PER_CREDIT (billing, D2)
+  // -------------------------------------------------------------------------
+
+  describe('USD_PER_CREDIT', () => {
+    it('defaults to the string 0.001', () => {
+      const { value, error } = validate();
+      expect(error).toBeUndefined();
+      expect(value['USD_PER_CREDIT']).toBe('0.001');
+    });
+
+    it.each(['0.01', '1', '0.0001'])('accepts %s', (v) => {
+      const { value, error } = validate({ USD_PER_CREDIT: v });
+      expect(error).toBeUndefined();
+      expect(value['USD_PER_CREDIT']).toBe(v);
+    });
+
+    it.each(['1e-3', '-0.001', 'abc', '.5'])('rejects %s', (v) => {
+      const { error } = validate({ USD_PER_CREDIT: v });
+      expect(error?.message).toMatch(/USD_PER_CREDIT must be a plain decimal/);
+    });
+
+    it.each(['0', '0.000'])('rejects zero (%s)', (v) => {
+      const { error } = validate({ USD_PER_CREDIT: v });
+      expect(error?.message).toMatch(/USD_PER_CREDIT must be greater than 0/);
+    });
+  });
+
+  // -------------------------------------------------------------------------
   // MOCK_PROVIDER_ENABLED
   // -------------------------------------------------------------------------
 
