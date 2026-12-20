@@ -674,6 +674,28 @@ Do not write balances anywhere else, do not UPDATE/DELETE journal rows
 (corrections are new entries), and do not change the posting sort or the
 lock mode.
 
+### Reserve in GatewayService after routing; settle/release inside record(); fixed lock order; fail closed on unpriced models
+
+Date: Billing slice 6a
+Reason: A guard runs before validation and routing, so it cannot know the
+resolved model's price; `ReservationService.reserve()` therefore runs in
+`GatewayService` after routing and the adapter lookup and before the provider
+call. Cache hits take no reservation. No rate-card price for the resolved
+model → 422 `model_not_priced`; not enough spendable credit → 402
+`insufficient_credits`; neither is sent to the provider nor metered. The
+reservation is a proven upper bound (`reservationBound()`: prompt bound + the
+`max_tokens` that is injected and sent, priced at current period totals,
++2 µcr) and returns `X-Credits-Reserved` / `X-Credits-Available`. Settle,
+overrun, direct settle and release all happen in `SettlementService.settle()`
+inside `UsageRecorder.record()`'s transaction, with the reservation's
+rate-card version. The sweeper (cron → Bull `reservation-sweep`) expires
+overdue held reservations. Every billing transaction locks in this order:
+the tenant's ledger accounts (sorted by id, `FOR NO KEY UPDATE`) →
+reservation row (`FOR UPDATE`; sweeper `SKIP LOCKED`) → budgets (slice 7) →
+`usage_period_totals`. Enforcement has no off switch; existing tenants need
+a grant. Do not move reservation into a guard, do not settle outside the
+record transaction, and do not change the lock order.
+
 ## Current Phase
 
 V1 COMPLETE (T01–T56). V2 IN PROGRESS.
