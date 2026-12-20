@@ -245,8 +245,11 @@ psql -h localhost -U gateway llmgateway_billing_dev -c \
 # 6. Rate cards. The tenant's effective prices (credits as decimal strings):
 curl localhost:3100/api/v1/billing/rate-card -H "Authorization: Bearer $KEY"
 # Admin: find the default card id, then schedule a new price version. It must
-# start in the future and list EVERY model it prices (both directions; per
-# direction tiers start at 0, starts increase, prices never increase).
+# start in the future and after the card's latest version, and it is a
+# complete price list: re-list EVERY model the latest version prices (both
+# directions; per direction tiers start at 0, starts increase, prices never
+# increase), or name a model in "remove_models" to drop it on purpose (a
+# dropped model is not billed). Otherwise 422, with "missing_models".
 # Effective versions are immutable (DB trigger).
 ADMIN='Authorization: Bearer billing-dev-admin-secret'
 curl localhost:3100/api/v1/admin/rate-cards -H "$ADMIN"
@@ -255,7 +258,12 @@ curl localhost:3100/api/v1/admin/rate-cards/<card id>/versions -H "$ADMIN" \
     "effective_from":"2027-01-01T00:00:00Z","markup_bps":1500,"items":[
      {"provider":"mock","model":"mock-small","direction":"input","tier_start_tokens":0,"ucr_per_1k_tokens":400000},
      {"provider":"mock","model":"mock-small","direction":"output","tier_start_tokens":0,"ucr_per_1k_tokens":1200000},
-     {"provider":"mock","model":"mock-small","direction":"output","tier_start_tokens":1000000,"ucr_per_1k_tokens":1000000}]}'
+     {"provider":"mock","model":"mock-small","direction":"output","tier_start_tokens":1000000,"ucr_per_1k_tokens":1000000},
+     {"provider":"mock","model":"mock-large","direction":"input","tier_start_tokens":0,"ucr_per_1k_tokens":2500000},
+     {"provider":"mock","model":"mock-large","direction":"output","tier_start_tokens":0,"ucr_per_1k_tokens":12000000}],
+    "remove_models":[]}'
+# To drop mock-large instead: leave its items out and send
+#   "remove_models":[{"provider":"mock","model":"mock-large"}]
 curl localhost:3100/api/v1/admin/rate-cards/<card id>/versions -H "$ADMIN"
 # A tenant-specific card (models it does not price fall back to the default):
 curl localhost:3100/api/v1/admin/rate-cards -H "$ADMIN" \

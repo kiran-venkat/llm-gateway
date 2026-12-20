@@ -643,7 +643,8 @@ the markup line go negative). Rate-card versions are immutable once
 `effective_from <= now()` (trigger), except inside the transaction that
 created them; new prices are a new future version via
 `POST /api/v1/admin/rate-cards/:id/versions`. A version is a complete price
-list. Customer prices live only in rate cards; `model_pricing` stays COGS.
+list, so a new version must re-list every priced model or name it in
+remove_models (else 422), and must start after the card's latest version. Customer prices live only in rate cards; `model_pricing` stays COGS.
 
 ## Current Phase
 

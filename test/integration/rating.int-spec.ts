@@ -46,6 +46,9 @@ function flat(model: string, input: number, output: number): ItemBody[] {
   ];
 }
 
+/** mock-large at its seeded default price (v1 prices both mock models). */
+const LARGE_AT_V1 = flat('mock-large', 3_000_000, 15_000_000);
+
 /**
  * Billing slice 4: every usage event gets exactly one usage_charges row in
  * the same transaction, priced by the rate-card version effective at the
@@ -98,7 +101,11 @@ describe('Rating: rate cards and usage charges (slice 4)', () => {
   /** Schedule a version via the admin API, `leadMs` in the future. */
   async function scheduleVersion(
     cardId: string,
-    body: { markup_bps: number; items: ItemBody[] },
+    body: {
+      markup_bps: number;
+      items: ItemBody[];
+      remove_models?: Array<{ provider: string; model: string }>;
+    },
     leadMs = 1_200,
   ): Promise<{ id: string; version: number; effectiveFrom: Date }> {
     const effectiveFrom = new Date(Date.now() + leadMs);
@@ -180,7 +187,7 @@ describe('Rating: rate cards and usage charges (slice 4)', () => {
   it('a version scheduled at T prices occurred_at T−1ms at the old price and T at the new one', async () => {
     const v2 = await scheduleVersion(defaultCardId, {
       markup_bps: 0,
-      items: flat('mock-small', 1_000_000, 3_000_000),
+      items: [...flat('mock-small', 1_000_000, 3_000_000), ...LARGE_AT_V1],
     });
     expect(v2.version).toBe(2);
     await waitUntilPast(v2.effectiveFrom);
@@ -566,7 +573,7 @@ describe('Rating: rate cards and usage charges (slice 4)', () => {
         defaultCardId,
         {
           markup_bps: 100,
-          items: flat('mock-small', 1, 1),
+          items: [...flat('mock-small', 1, 1), ...LARGE_AT_V1],
         },
         60_000,
       );
@@ -642,12 +649,12 @@ describe('Rating: rate cards and usage charges (slice 4)', () => {
     it('version numbers are max + 1, versions are listed newest first, cards are one per tenant, admin only', async () => {
       const a = await scheduleVersion(
         defaultCardId,
-        { markup_bps: 1, items: flat('mock-small', 5, 5) },
+        { markup_bps: 1, items: [...flat('mock-small', 5, 5), ...LARGE_AT_V1] },
         60_000,
       );
       const b = await scheduleVersion(
         defaultCardId,
-        { markup_bps: 2, items: flat('mock-small', 4, 4) },
+        { markup_bps: 2, items: [...flat('mock-small', 4, 4), ...LARGE_AT_V1] },
         120_000,
       );
       expect([a.version, b.version]).toEqual([2, 3]);
@@ -699,6 +706,123 @@ describe('Rating: rate cards and usage charges (slice 4)', () => {
         .get(RATE_CARDS)
         .set('Authorization', `Bearer ${tenant.apiKey}`);
       expect(tenantKey.status).toBe(403);
+    });
+
+    // ── Fix-up: a version must re-list every model or remove it ─────────
+
+    describe('version timeline', () => {
+      const post = (cardId: string, body: Record<string, unknown>) =>
+        request(t.server)
+          .post(`${RATE_CARDS}/${cardId}/versions`)
+          .set('Authorization', ADMIN)
+          .send(body);
+
+      it('omitting mock-large → 422 naming it; nothing is created', async () => {
+        const res = await post(defaultCardId, {
+          effective_from: new Date(Date.now() + 60_000).toISOString(),
+          markup_bps: 0,
+          items: flat('mock-small', 1, 1),
+        });
+        expect(res.status).toBe(422);
+        expect(res.body).toMatchObject({
+          error: 'invalid_rate_card',
+          missing_models: [{ provider: 'mock', model: 'mock-large' }],
+        });
+        expect(res.body.message).toMatch(
+          /missing models priced by the latest version \(v1\): mock\/mock-large; re-list them in items or name them in remove_models/,
+        );
+
+        const unknownRemoval = await post(defaultCardId, {
+          effective_from: new Date(Date.now() + 60_000).toISOString(),
+          markup_bps: 0,
+          items: [...flat('mock-small', 1, 1), ...LARGE_AT_V1],
+          remove_models: [{ provider: 'mock', model: 'mock-unpriced' }],
+        });
+        expect(unknownRemoval.status).toBe(422);
+        expect(unknownRemoval.body.message).toBe(
+          'remove_models: mock/mock-unpriced is not priced by the latest version (v1)',
+        );
+        expect(await t.prisma.rateCardVersion.count()).toBe(1);
+      });
+
+      it('the same request with remove_models → created; mock-large then rates as unknown_model after T', async () => {
+        const v2 = await scheduleVersion(defaultCardId, {
+          markup_bps: 0,
+          items: flat('mock-small', 1_000_000, 3_000_000),
+          remove_models: [{ provider: 'mock', model: 'mock-large' }],
+        });
+        expect(v2.version).toBe(2);
+
+        const largeBefore = makeEvent({
+          model: 'mock-large',
+          requestedModel: 'mock-large',
+        });
+        await recorder().record(largeBefore);
+        expect(await chargeOf(largeBefore.id)).toMatchObject({
+          rateCardVersionId: defaultVersionId,
+          billable: true,
+          totalUcr: 108_000n,
+        });
+
+        await waitUntilPast(v2.effectiveFrom);
+        const largeAfter = makeEvent({
+          model: 'mock-large',
+          requestedModel: 'mock-large',
+        });
+        const smallAfter = makeEvent();
+        await recorder().record(largeAfter);
+        await recorder().record(smallAfter);
+        expect(await chargeOf(largeAfter.id)).toMatchObject({
+          rateCardVersionId: null,
+          billable: false,
+          nonBillableReason: 'unknown_model',
+          totalUcr: 0n,
+        });
+        expect(await chargeOf(smallAfter.id)).toMatchObject({
+          rateCardVersionId: v2.id,
+          totalUcr: 22_000n,
+        });
+      });
+
+      it('effective_from not later than the latest version → 422, even if it is in the future', async () => {
+        const v2 = await scheduleVersion(
+          defaultCardId,
+          {
+            markup_bps: 0,
+            items: [...flat('mock-small', 1, 1), ...LARGE_AT_V1],
+          },
+          120_000,
+        );
+        for (const effectiveFrom of [
+          new Date(v2.effectiveFrom.getTime() - 60_000),
+          v2.effectiveFrom,
+        ]) {
+          const res = await post(defaultCardId, {
+            effective_from: effectiveFrom.toISOString(),
+            markup_bps: 0,
+            items: [...flat('mock-small', 2, 2), ...LARGE_AT_V1],
+          });
+          expect(res.status).toBe(422);
+          expect(res.body.message).toBe(
+            `effective_from must be later than the latest version (v2)'s ${v2.effectiveFrom.toISOString()}; versions form an append-only timeline`,
+          );
+        }
+        expect(await t.prisma.rateCardVersion.count()).toBe(2);
+      });
+
+      it('two concurrent creates at the same effective_from: one 201, one 422 (the check runs under the card lock)', async () => {
+        const body = {
+          effective_from: new Date(Date.now() + 60_000).toISOString(),
+          markup_bps: 0,
+          items: [...flat('mock-small', 1, 1), ...LARGE_AT_V1],
+        };
+        const results = await Promise.all([
+          post(defaultCardId, body),
+          post(defaultCardId, body),
+        ]);
+        expect(results.map((r) => r.status).sort()).toEqual([201, 422]);
+        expect(await t.prisma.rateCardVersion.count()).toBe(2);
+      });
     });
   });
 

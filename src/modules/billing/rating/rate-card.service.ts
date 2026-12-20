@@ -24,6 +24,7 @@ import {
   tierListError,
   tokensPerCredit,
 } from './rating';
+import { checkVersionTimeline } from './version-timeline';
 
 // ── Response shapes (snake_case, money as decimal strings, D1) ────────────
 
@@ -133,11 +134,26 @@ export class RateCardService {
       });
     }
 
-    const result = await this.repo.createVersion(rateCardId, {
-      effectiveFrom: new Date(dto.effective_from),
-      markupBps: dto.markup_bps,
-      items: dto.items.map(toItemRow),
-    });
+    const effectiveFrom = new Date(dto.effective_from);
+    const removeModels = (dto.remove_models ?? []).map((m) => ({
+      provider: m.provider,
+      model: m.model,
+    }));
+    const result = await this.repo.createVersion(
+      rateCardId,
+      {
+        effectiveFrom,
+        markupBps: dto.markup_bps,
+        items: dto.items.map(toItemRow),
+      },
+      // Runs inside the transaction that locks the card row.
+      (latest) =>
+        checkVersionTimeline(latest, {
+          effectiveFrom,
+          models: dto.items,
+          removeModels,
+        }),
+    );
     switch (result.kind) {
       case 'card_not_found':
         throw new NotFoundException(`Rate card '${rateCardId}' not found`);
@@ -146,10 +162,11 @@ export class RateCardService {
           error: 'invalid_rate_card',
           message: `effective_from must be in the future (now is ${result.dbNow.toISOString()}); versions are immutable once effective`,
         });
-      case 'effective_from_taken':
-        throw new ConflictException({
-          error: 'rate_card_version_exists',
-          message: `Rate card '${rateCardId}' already has a version effective from ${dto.effective_from}`,
+      case 'rejected':
+        throw new UnprocessableEntityException({
+          error: 'invalid_rate_card',
+          message: result.rejection.problems.join('; '),
+          missing_models: result.rejection.missingModels,
         });
       case 'created':
         return toVersionResponse(result.version, await this.repo.dbNow());

@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { DbClient } from '../db-client';
 import { Direction, Tier } from './rating';
+import { LatestVersion, TimelineRejection } from './version-timeline';
 
 /** The prices that apply to one (tenant, provider, model) at one instant. */
 export interface EffectivePrice {
@@ -56,7 +57,12 @@ export type CreateVersionResult =
   | { kind: 'created'; version: VersionWithItems }
   | { kind: 'card_not_found' }
   | { kind: 'not_in_future'; dbNow: Date }
-  | { kind: 'effective_from_taken' };
+  | { kind: 'rejected'; rejection: TimelineRejection };
+
+/** Decides, inside the locked transaction, whether the version may be appended. */
+export type VersionGuard = (
+  latest: LatestVersion | null,
+) => TimelineRejection | null;
 
 interface PriceRow {
   rate_card_id: string;
@@ -216,12 +222,15 @@ export class RateCardRepository {
 
   /**
    * Insert a future version and its items in one transaction. The card row
-   * is locked so concurrent calls get consecutive version numbers
-   * (next = max + 1). effective_from is checked against the DB clock.
+   * is locked (FOR UPDATE), so concurrent calls are serialised: each sees
+   * the version the previous one appended, `guard` judges the new version
+   * against that latest version, and version numbers are max + 1.
+   * effective_from is checked against the DB clock.
    */
   async createVersion(
     rateCardId: string,
     input: NewVersion,
+    guard: VersionGuard,
   ): Promise<CreateVersionResult> {
     return this.prisma.$transaction(async (tx) => {
       const cards = await tx.$queryRaw<
@@ -236,10 +245,8 @@ export class RateCardRepository {
         return { kind: 'not_in_future', dbNow };
       }
 
-      const taken = await tx.rateCardVersion.count({
-        where: { rateCardId, effectiveFrom: input.effectiveFrom },
-      });
-      if (taken > 0) return { kind: 'effective_from_taken' };
+      const rejection = guard(await this.latestVersion(tx, rateCardId));
+      if (rejection) return { kind: 'rejected', rejection };
 
       const last = await tx.rateCardVersion.aggregate({
         where: { rateCardId },
@@ -306,6 +313,29 @@ export class RateCardRepository {
         })),
       ),
     }));
+  }
+
+  /** The card's version with the greatest effective_from (effective or not). */
+  private async latestVersion(
+    db: DbClient,
+    rateCardId: string,
+  ): Promise<LatestVersion | null> {
+    const latest = await db.rateCardVersion.findFirst({
+      where: { rateCardId },
+      orderBy: { effectiveFrom: 'desc' },
+      select: { id: true, version: true, effectiveFrom: true },
+    });
+    if (!latest) return null;
+    const models = await db.rateCardItem.findMany({
+      where: { versionId: latest.id },
+      distinct: ['provider', 'model'],
+      select: { provider: true, model: true },
+    });
+    return {
+      version: latest.version,
+      effectiveFrom: latest.effectiveFrom,
+      models,
+    };
   }
 
   /** The DB clock (versions are effective against it, not the app's). */
