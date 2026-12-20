@@ -1,6 +1,6 @@
 # Plan: AI usage billing engine
 
-Status: **slice 4 built (local branch `feat/billing-s4-rating`), awaiting planning review**
+Status: **slice 5 built (local branch `feat/billing-s5-ledger-wallet`), awaiting planning review**
 Owner: Kiran. Plan/review chat: Claude (planning). Build chats: one per slice.
 Last updated: 2026-12-20
 
@@ -270,8 +270,8 @@ Status legend: ⬜ not started · 🟨 in progress · ✅ done · 🔁 needs fix
 | 2a | Token capture, gateway side (mock only): stream outcomes, deferred headers, abort on disconnect, failure metering, idempotent `UsageJob`, `test:int` in CI | ✅ reviewed (planning chat re-ran unit 599 + int 39/39); 2026-12-19, branch `feat/billing-s2a-token-capture` (local, not pushed; based on `feat/billing-s1-mock-harness`). CI job unverified until pushed. See change log |
 | 2b | Token capture, real adapters: OpenAI/Anthropic/Gemini stream usage + `signal` forwarding (SDKs mocked) | ✅ reviewed (planning chat re-ran tsc, unit 635 + int 39/39); 2026-12-19, branch `feat/billing-s2b-adapter-usage` (local, not pushed; based on `feat/billing-s2a-token-capture`). Real adapters verified with mocked SDKs only (no paid calls). See change log |
 | 3 | Usage events: idempotent metering on every path | ✅ 2026-12-19, branch `feat/billing-s3-usage-events` (local, not pushed; based on `feat/billing-s2b-adapter-usage`). Reviewed: planning chat re-ran tsc, unit 700 + int 59/59, read the migration and recorder. Unit 700 + int 59/59 (×2). See change log |
-| 4 | Rate cards and rating | ✅ 2026-12-20, branch `feat/billing-s4-rating` (local, not pushed; based on `feat/billing-s3-usage-events`). Unit 768 + int 72/72 (×2). Reviewed (planning chat re-ran tsc, unit 768 + int 72/72, read triggers + rating). Fix-up done 2026-12-20 (a new version must re-list every model of the latest version or name it in `remove_models`; append-only timeline): unit 783 + int 76/76 (×2). Deviations in change log (base line derived from the rounded total, same-transaction exception in the immutability trigger) |
-| 5 | Double-entry ledger + prepaid wallet (no hot-path wiring) | ⬜ |
+| 4 | Rate cards and rating | ✅ 2026-12-20, branch `feat/billing-s4-rating` (local, not pushed; based on `feat/billing-s3-usage-events`). Unit 768 + int 72/72 (×2). Reviewed (planning chat re-ran tsc, unit 768 + int 72/72, read triggers + rating). Fix-up done 2026-12-20 (a new version must re-list every model of the latest version or name it in `remove_models`; append-only timeline): unit 783 + int 76/76 (×2); fix-up reviewed by planning chat. Deviations in change log (base line derived from the rounded total, same-transaction exception in the immutability trigger) |
+| 5 | Double-entry ledger + prepaid wallet (no hot-path wiring) | ✅ 2026-12-20, branch `feat/billing-s5-ledger-wallet` (local, not pushed; based on `feat/billing-s4-rating` incl. its fix-up). Unit 849 + int 104/104 (×2). 500 parallel reserves vs 100 credits: 100 ok / 400 `insufficient_credits` / 0 deadlocks, ×3. Deviations in change log (trigger lock is `FOR NO KEY UPDATE`, extra `ledger_accounts` guard) |
 | 6 | Reserve / settle / release on the hot path | ⬜ |
 | 7 | Budgets and limits per tenant and per key | ⬜ |
 | 8 | Postpaid: Stripe meters, invoices, webhook inbox | ⬜ |
@@ -481,14 +481,14 @@ Only claim what a script in the repo reproduces. Record results here as slices l
 
 | Metric | How | Result |
 | --- | --- | --- |
-| Ledger drift under concurrency | slice 6 test: 1,000 concurrent mixed requests × 20 runs; check I1–I7 | — |
+| Ledger drift under concurrency | slice 6 test: 1,000 concurrent mixed requests × 20 runs; check I1–I7 | **Slice 5, ledger only, not the hot path** (`ledger-wallet.int-spec.ts`): 100-credit wallet, 500 parallel 1-credit reserve-shaped entries through `LedgerService`, 3 runs: each run exactly 100 succeed, 400 `InsufficientCredits`, 0 deadlock/contention errors; final available 0, reserved 100; I1 + I2 checks 0 rows. Wall time per run 150–189 ms (median ≈155 ms; two full `test:int` runs: 178/153/151 and 189/156/150 ms), MacBook (10 cores), local Homebrew PG 16, Prisma pool 21. Mixed run: 200 parallel grants + spends → 0 contention, balances = Σ postings, available ≥ 0 at every sample. Slice 6 number still to come |
 | Overspend events | same runs: count of `available < min_balance` (should be 0, DB-enforced) and overrun write-offs | — |
 | Duplicate safety | replay all events 3× in shuffled order; compare balance snapshot hash | — |
 | Hot-path cost of reservation | `bench-reserve.ts`: p50/p99 added latency, reserves/s on one wallet (MacBook, local PG) | — |
 | Stream failure metering coverage | % of midway failures/disconnects that yield an event (target 100%), exact vs estimated split | — |
 | Drift detection | `inject-drift.ts`: detection rate per drift type, false positives on clean data, time for 100k events | — |
 | Stripe sync accuracy | Σ meter quantity vs Σ ledger revenue per period (fake + one real test-mode run) | — |
-| Test count | before/after; unit vs integration vs concurrency | 514 unit before · after slice 1: 556 unit (39 suites) + 30 integration (3 suites) · after slice 2a: 599 unit (39 suites) + 39 integration (4 suites) · after slice 2b: 635 unit (40 suites, 3 skipped) + 39 integration (4 suites) · after slice 3: 700 unit (44 suites, 3 skipped) + 59 integration (5 suites, incl. a 200-concurrent-request run) · after slice 4: 768 unit (49 suites, 3 skipped; incl. a 600-case seeded property test of telescoped rating) + 72 integration (6 suites, incl. 100 concurrent `record()` calls across tier boundaries) · after the slice 4 fix-up: 783 unit (50 suites, 3 skipped) + 76 integration (6 suites) |
+| Test count | before/after; unit vs integration vs concurrency | 514 unit before · after slice 1: 556 unit (39 suites) + 30 integration (3 suites) · after slice 2a: 599 unit (39 suites) + 39 integration (4 suites) · after slice 2b: 635 unit (40 suites, 3 skipped) + 39 integration (4 suites) · after slice 3: 700 unit (44 suites, 3 skipped) + 59 integration (5 suites, incl. a 200-concurrent-request run) · after slice 4: 768 unit (49 suites, 3 skipped; incl. a 600-case seeded property test of telescoped rating) + 72 integration (6 suites, incl. 100 concurrent `record()` calls across tier boundaries) · after the slice 4 fix-up: 783 unit (50 suites, 3 skipped) + 76 integration (6 suites) · after slice 5: 849 unit (54 suites, 3 skipped) + 104 integration (7 suites, incl. 3 × 500 parallel ledger entries and a 200-entry mixed run) |
 
 ---
 
@@ -835,4 +835,87 @@ Only claim what a script in the repo reproduces. Record results here as slices l
     backfill, on tenant creation, and lazily on grant/wallet reads.
   - Grant replay with the same key returns the original entry; same key with a
     different amount or tenant → 409.
-
+- 2026-12-20 (slice 5 built, branch `feat/billing-s5-ledger-wallet`, from
+  `feat/billing-s4-rating` because slice 4 is not merged): ledger + wallet, not
+  wired into the request path. Unit 783 → 849, int 76 → 104 (×2). Deviations and
+  notes for review:
+  - **Balance trigger is AFTER INSERT and locks with `FOR NO KEY UPDATE`, not
+    `FOR UPDATE`.** Acceptance 4 caught it: the posting's FK check on
+    `account_id` runs first (RI triggers sort before ours) and holds
+    `FOR KEY SHARE` on the account row; `FOR UPDATE` conflicts with that, so
+    two concurrent postings deadlocked until `deadlock_timeout`. 500 parallel
+    reserves took 28 s and most hit the Prisma pool timeout. `NO KEY UPDATE`
+    (what a plain UPDATE takes) still serialises writers per account and is
+    compatible with FK key-share locks: 500 entries now take ~155 ms. Lock
+    order stays "postings sorted by account id" (one multi-row INSERT; AFTER
+    row triggers fire in row order).
+  - **The trigger checks `min_balance` itself under that lock** and raises
+    `check_violation` (23514) with `CONSTRAINT = ledger_accounts_min_balance_check`
+    and a `key=value` message (account, code, balance, change, min).
+    `LedgerService` parses it for `available_credits` (balance − min of the
+    failing account) and `required_credits`; the 402 body also names the
+    `account`. The table CHECK stays as the backstop (then available is read
+    fresh). Prisma reports raw failures as P2010 with the SQLSTATE in
+    `meta.code`; COMMIT-time failures (deferred triggers) arrive as unknown
+    request errors and are left as 500s (they mean a bug, not a customer error).
+  - **Extra DB guards (not in the prompt):** `ledger_accounts` BEFORE UPDATE
+    guard: `balance`/`version` change only from inside the posting trigger
+    (`pg_trigger_depth() >= 2`), `tenant_id`/`code`/`normal_side` are immutable,
+    `min_balance` may change (slice 8); DELETE on `ledger_accounts` blocked;
+    `reverses_entry_id` is a composite FK `(reverses_entry_id, tenant_id)` →
+    `journal_entries(id, tenant_id)` (same-tenant reversals); `request_hash` hex
+    CHECK; index on `ledger_postings(entry_id)` for the deferred check. Without
+    the guard a direct `UPDATE … SET balance` would break I2 silently. **Slice 9's
+    `inject-drift.ts` must disable `ledger_accounts_guard`** (the table owner can
+    `ALTER TABLE … DISABLE TRIGGER` inside a transaction, as the drift test does),
+    not use a session flag.
+  - **request_hash covers** tenant, kind, postings (sorted by code, amounts as
+    strings), reference, memo, `effectiveAt` only when given, `reversesEntryId`.
+    So same key + different memo is also 409, and a key reused by another tenant
+    is 409. `LedgerService` rejects an entry that names one account twice
+    (every §3.2 shape uses distinct accounts).
+  - **Typed errors:** `InsufficientCreditsError` 402 `insufficient_credits`
+    (also raised if `customer_reserved` would go negative, which in slice 6 would
+    mean a release/settle bug); `IdempotencyConflictError` 409
+    `idempotency_conflict` (+ `entry_id`); `LedgerContentionError` 503
+    `ledger_contention`, `retryable: true`, reason `deadlock` (40P01/P2034),
+    `serialization_failure` (40001) or `transaction_timeout` (P2028); no retry.
+    After any of them **a caller-supplied transaction is aborted**: slice 6 must
+    roll back (or post under a SAVEPOINT if it needs to continue).
+    `LedgerNotProvisionedError` if the tenant has no accounts: `post()` does not
+    provision; grant and wallet reads do.
+  - **Provisioning:** `TenantsRepository.create(data, afterCreate)` runs the
+    insert and `ensureTenantLedger` in one transaction (a provisioning failure
+    rolls the tenant back; tested). `TenantsModule` imports `LedgerModule` (no
+    cycle: `LedgerModule` only needs the global Prisma). The seed
+    (`upsertMockTenant`) still creates tenants directly, so dev/test tenants get
+    their ledger lazily; in the manual run the mock tenant was provisioned on its
+    first grant (migrate ran before seed, so the backfill had no tenants).
+  - **API details:** grant amount regex = at most 12 integer digits and 6
+    decimals (µcr fits BIGINT with headroom); `"0"` passes the DTO and is 422
+    `invalid_amount`; bad tenant id 400 (ParseUUIDPipe); a wrong admin secret is
+    403 (AdminGuard), no header 401. Ledger entries return postings as
+    `{account, side, amount}` (absolute credits, debits first) and include
+    `idempotency_key`; default page 20, max 100; the cursor carries `posted_at`
+    in epoch **microseconds** (a ms cursor would skip/repeat entries posted in
+    one transaction, which share `posted_at`; tested with 10 such entries).
+    Wallet `min_balance` is null-able in the shape but always set for
+    `customer_available`.
+  - Prisma models were added for the four tables; the composite reversal FK is
+    hand-written SQL Prisma does not model (a `migrate dev` diff would drop it,
+    like slice 4's partial index). `billing_accounts.updated_at` has no update
+    trigger yet (nothing updates the row in slice 5).
+  - I1/I2 checks: `findUnbalancedEntries` / `findBalanceDrift` in
+    `billing/ledger/ledger-invariants.ts` (read-only, optional tenant filter),
+    for slice 9. A test proves the drift check is not vacuous.
+  - Journal-shape helpers (`billing/ledger/journal-shapes.ts`): grant, reserve,
+    release, settle A ≤ R (zero lines left out). The overrun shape is slice 6's.
+  - **Proposed D-change (D3):** "Wallet spend uses a single UPDATE … guarded by a
+    CHECK" → "Account balances are maintained by an AFTER INSERT trigger on
+    `ledger_postings` (row lock `FOR NO KEY UPDATE`, postings sorted by account
+    id); the CHECK `balance >= min_balance` makes overspend a constraint
+    violation." §4.3's lock-order line should name the wallet accounts in
+    account-id order.
+  - Manual check (`llmgateway_billing_dev` recreated, mock only): grant 50 → 201;
+    repeat → 200 `replayed: true`, same id; same key with 60 → 409; wallet
+    `"50.000000"`; ledger 1 entry; `customer_available` and `grants` = 50000000 µcr.

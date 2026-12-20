@@ -268,6 +268,23 @@ curl localhost:3100/api/v1/admin/rate-cards/<card id>/versions -H "$ADMIN"
 # A tenant-specific card (models it does not price fall back to the default):
 curl localhost:3100/api/v1/admin/rate-cards -H "$ADMIN" \
   -H 'Content-Type: application/json' -d '{"tenant_id":"<tenant id>","name":"Negotiated"}'
+
+# 7. Wallet and ledger (credits as decimal strings; 1 credit = 1,000,000 µcr).
+#    Admin grant: Dr grants · Cr customer_available. Idempotent on
+#    idempotency_key: the same body again → 200 with "replayed": true; the same
+#    key with a different body → 409 idempotency_conflict.
+TENANT=$(psql -h localhost -U gateway llmgateway_billing_dev -tAc \
+  "SELECT id FROM tenants WHERE slug = 'mock-tenant'")
+curl localhost:3100/api/v1/admin/tenants/$TENANT/credits -H "$ADMIN" \
+  -H 'Content-Type: application/json' \
+  -d '{"amount":"50","idempotency_key":"welcome-1","memo":"Welcome credits"}'
+# The tenant's wallet (available, reserved, min_balance, spendable) and its
+# journal history, newest first (pass next_cursor as ?cursor= for more):
+curl localhost:3100/api/v1/billing/wallet -H "Authorization: Bearer $KEY"
+curl "localhost:3100/api/v1/billing/ledger?limit=20" -H "Authorization: Bearer $KEY"
+# Balances per ledger account (µcr; kept by a trigger on ledger_postings):
+psql -h localhost -U gateway llmgateway_billing_dev -c \
+  "SELECT code, balance, min_balance FROM ledger_accounts WHERE tenant_id = '$TENANT' ORDER BY code;"
 ```
 
 Lost the API key? A re-run of the seed does not print it again (raw keys are
