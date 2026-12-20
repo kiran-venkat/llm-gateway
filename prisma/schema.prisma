@@ -24,6 +24,9 @@ model Tenant {
   usageDaily      UsageDaily[]
   cacheEntries    CacheEntry[]
   usageEvents     UsageEvent[]
+  rateCards       RateCard[]
+  periodTotals    UsagePeriodTotal[]
+  usageCharges    UsageCharge[]
 
   @@map("tenants")
 }
@@ -231,6 +234,7 @@ model UsageEvent {
   tenant    Tenant                @relation(fields: [tenantId], references: [id], onDelete: Restrict)
   apiKey    ApiKey                @relation(fields: [apiKeyId], references: [id], onDelete: Restrict)
   conflicts UsageIngestConflict[]
+  charge    UsageCharge?
 
   @@index([tenantId, occurredAt])
   @@index([apiKeyId, occurredAt])
@@ -253,4 +257,97 @@ model UsageIngestConflict {
   @@unique([usageEventId, incomingPayloadHash])
   @@index([tenantId, detectedAt])
   @@map("usage_ingest_conflicts")
+}
+
+// ─── Billing: rating (slice 4) ───────────────────────────────────────────────
+// Hand-written SQL in the migration adds what Prisma cannot express: CHECKs,
+// the partial unique index for the single default card, the immutability
+// trigger on effective versions and the append-only trigger on usage_charges.
+
+/// A price list. tenant_id NULL = the platform default card (at most one).
+model RateCard {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId  String?  @unique @map("tenant_id") @db.Uuid
+  name      String   @db.VarChar(255)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz()
+
+  tenant   Tenant?           @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  versions RateCardVersion[]
+
+  @@map("rate_cards")
+}
+
+/// Effective-dated prices. Immutable once effective_from <= now() (trigger).
+model RateCardVersion {
+  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  rateCardId    String   @map("rate_card_id") @db.Uuid
+  version       Int
+  effectiveFrom DateTime @map("effective_from") @db.Timestamptz()
+  markupBps     Int      @map("markup_bps")
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz()
+
+  rateCard RateCard       @relation(fields: [rateCardId], references: [id], onDelete: Restrict)
+  items    RateCardItem[]
+  charges  UsageCharge[]
+
+  @@unique([rateCardId, version])
+  @@unique([rateCardId, effectiveFrom])
+  @@map("rate_card_versions")
+}
+
+/// One graduated tier: price in micro-credits per 1k tokens from tier_start_tokens on.
+model RateCardItem {
+  id              String @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  versionId       String @map("version_id") @db.Uuid
+  provider        String @db.VarChar(50)
+  model           String @db.VarChar(100)
+  /// input | output
+  direction       String
+  tierStartTokens BigInt @map("tier_start_tokens")
+  ucrPer1kTokens  BigInt @map("ucr_per_1k_tokens")
+
+  version RateCardVersion @relation(fields: [versionId], references: [id], onDelete: Restrict)
+
+  @@unique([versionId, provider, model, direction, tierStartTokens])
+  @@map("rate_card_items")
+}
+
+/// Billable period-to-date tokens per (tenant, UTC month, provider, model). Drives tiers.
+model UsagePeriodTotal {
+  tenantId     String   @map("tenant_id") @db.Uuid
+  periodStart  DateTime @map("period_start") @db.Timestamptz()
+  provider     String   @db.VarChar(50)
+  model        String   @db.VarChar(100)
+  inputTokens  BigInt   @default(0) @map("input_tokens")
+  outputTokens BigInt   @default(0) @map("output_tokens")
+  updatedAt    DateTime @default(now()) @map("updated_at") @db.Timestamptz()
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+
+  @@id([tenantId, periodStart, provider, model])
+  @@map("usage_period_totals")
+}
+
+/// Exactly one per usage event (I4). Append-only (trigger).
+model UsageCharge {
+  usageEventId      String   @id @map("usage_event_id") @db.Uuid
+  tenantId          String   @map("tenant_id") @db.Uuid
+  rateCardVersionId String?  @map("rate_card_version_id") @db.Uuid
+  periodStart       DateTime @map("period_start") @db.Timestamptz()
+  inputUcr          BigInt   @map("input_ucr")
+  outputUcr         BigInt   @map("output_ucr")
+  markupUcr         BigInt   @map("markup_ucr")
+  totalUcr          BigInt   @map("total_ucr")
+  billable          Boolean
+  /// pre_output_error | cache_hit | unknown_model | zero_tokens (NULL when billable)
+  nonBillableReason String?  @map("non_billable_reason")
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz()
+
+  usageEvent      UsageEvent       @relation(fields: [usageEventId], references: [id], onDelete: Restrict)
+  tenant          Tenant           @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  rateCardVersion RateCardVersion? @relation(fields: [rateCardVersionId], references: [id], onDelete: Restrict)
+
+  @@index([tenantId, periodStart])
+  @@index([rateCardVersionId])
+  @@map("usage_charges")
 }
