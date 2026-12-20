@@ -27,6 +27,9 @@ model Tenant {
   rateCards       RateCard[]
   periodTotals    UsagePeriodTotal[]
   usageCharges    UsageCharge[]
+  billingAccount  BillingAccount?
+  ledgerAccounts  LedgerAccount[]
+  journalEntries  JournalEntry[]
 
   @@map("tenants")
 }
@@ -350,4 +353,86 @@ model UsageCharge {
   @@index([tenantId, periodStart])
   @@index([rateCardVersionId])
   @@map("usage_charges")
+}
+
+// ─── Billing: ledger and wallet (slice 5) ────────────────────────────────────
+// Hand-written SQL in the migration adds what Prisma cannot express: CHECKs,
+// the posting → balance trigger, the deferred balanced-entry constraint
+// triggers, the append-only triggers and the same-tenant reversal FK.
+// LedgerService (raw SQL) is the only writer of the ledger tables.
+
+/// Billing settings per tenant (D8). Postpaid: customer_available min = -credit_limit.
+model BillingAccount {
+  tenantId                     String   @id @map("tenant_id") @db.Uuid
+  /// prepaid | postpaid
+  mode                         String   @default("prepaid")
+  defaultMaxTokens             Int      @default(4096) @map("default_max_tokens")
+  creditLimitUcr               BigInt   @default(0) @map("credit_limit_ucr")
+  stripeCustomerId             String?  @map("stripe_customer_id") @db.VarChar(255)
+  stripeSubscriptionId         String?  @map("stripe_subscription_id") @db.VarChar(255)
+  chargePartialOnProviderError Boolean  @default(true) @map("charge_partial_on_provider_error")
+  createdAt                    DateTime @default(now()) @map("created_at") @db.Timestamptz()
+  updatedAt                    DateTime @default(now()) @map("updated_at") @db.Timestamptz()
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+
+  @@map("billing_accounts")
+}
+
+/// One per (tenant, code). balance is cached in normal-side orientation and
+/// maintained only by the ledger_postings insert trigger.
+model LedgerAccount {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId   String   @map("tenant_id") @db.Uuid
+  code       String
+  /// debit | credit (fixed by code)
+  normalSide String   @map("normal_side")
+  balance    BigInt   @default(0)
+  minBalance BigInt?  @map("min_balance")
+  version    BigInt   @default(0)
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz()
+
+  tenant   Tenant          @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  postings LedgerPosting[]
+
+  @@unique([tenantId, code])
+  @@map("ledger_accounts")
+}
+
+/// Append-only. Postings sum to 0 and number at least 2 (deferred trigger).
+model JournalEntry {
+  id              String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId        String   @map("tenant_id") @db.Uuid
+  kind            String
+  idempotencyKey  String   @unique @map("idempotency_key") @db.VarChar(255)
+  referenceType   String?  @map("reference_type") @db.VarChar(50)
+  referenceId     String?  @map("reference_id") @db.VarChar(255)
+  effectiveAt     DateTime @default(now()) @map("effective_at") @db.Timestamptz()
+  postedAt        DateTime @default(now()) @map("posted_at") @db.Timestamptz()
+  memo            String?  @db.VarChar(500)
+  reversesEntryId String?  @map("reverses_entry_id") @db.Uuid
+  requestHash     String   @map("request_hash") @db.Char(64)
+
+  tenant   Tenant          @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  postings LedgerPosting[]
+
+  @@unique([id, tenantId])
+  @@index([tenantId, postedAt(sort: Desc), id(sort: Desc)])
+  @@map("journal_entries")
+}
+
+/// Signed amount in µcr: + debit, − credit. Append-only.
+model LedgerPosting {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  entryId   String   @map("entry_id") @db.Uuid
+  accountId String   @map("account_id") @db.Uuid
+  amount    BigInt
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz()
+
+  entry   JournalEntry  @relation(fields: [entryId], references: [id], onDelete: Restrict)
+  account LedgerAccount @relation(fields: [accountId], references: [id], onDelete: Restrict)
+
+  @@index([entryId])
+  @@index([accountId, createdAt, id])
+  @@map("ledger_postings")
 }
