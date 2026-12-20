@@ -1,5 +1,7 @@
 import {
+  directSettlePostings,
   grantPostings,
+  overrunSettlePostings,
   releasePostings,
   reservePostings,
   settlePostings,
@@ -83,5 +85,56 @@ describe('journal shapes (plan §3.2)', () => {
   it('settle rejects A > R (overrun is slice 6) and A < 0', () => {
     expect(() => settlePostings(11n, 10n)).toThrow(/overrun/);
     expect(() => settlePostings(-1n, 10n)).toThrow(RangeError);
+  });
+});
+
+describe('settle shapes with overrun and direct settle (plan 6a)', () => {
+  it('overrun: balances, omits zero lines, and no write-off line when headroom covers it', () => {
+    const postings = overrunSettlePostings(700n, 500n, 200n, 0n);
+    expect(sum(postings)).toBe(0n);
+    expect(postings).toEqual([
+      { code: 'customer_reserved', amount: 500n },
+      { code: 'customer_available', amount: 200n },
+      { code: 'revenue_usage', amount: -700n },
+    ]);
+  });
+
+  it('overrun: write-off line when headroom does not cover it', () => {
+    const postings = overrunSettlePostings(700n, 500n, 50n, 150n);
+    expect(sum(postings)).toBe(0n);
+    expect(postings.map((p) => p.code)).toEqual([
+      'customer_reserved',
+      'customer_available',
+      'write_off',
+      'revenue_usage',
+    ]);
+  });
+
+  it('overrun rejects amounts that do not add up', () => {
+    expect(() => overrunSettlePostings(700n, 500n, 100n, 0n)).toThrow(
+      RangeError,
+    );
+    expect(() => overrunSettlePostings(700n, 500n, -1n, 201n)).toThrow(
+      RangeError,
+    );
+  });
+
+  it('direct settle: from available, then write-off, revenue for the whole charge', () => {
+    expect(directSettlePostings(400n, 400n, 0n)).toEqual([
+      { code: 'customer_available', amount: 400n },
+      { code: 'revenue_usage', amount: -400n },
+    ]);
+    const split = directSettlePostings(400n, 100n, 300n);
+    expect(sum(split)).toBe(0n);
+    expect(split.map((p) => p.code)).toEqual([
+      'customer_available',
+      'write_off',
+      'revenue_usage',
+    ]);
+  });
+
+  it('direct settle rejects a zero charge and an unbalanced split', () => {
+    expect(() => directSettlePostings(0n, 0n, 0n)).toThrow(RangeError);
+    expect(() => directSettlePostings(400n, 100n, 100n)).toThrow(RangeError);
   });
 });

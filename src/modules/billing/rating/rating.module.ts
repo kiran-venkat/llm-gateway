@@ -22,6 +22,6 @@ import { UsageRater } from './usage-rater.service';
     UsageRater,
     RateCardService,
   ],
-  exports: [UsageRater],
+  exports: [UsageRater, RateCardRepository, UsageChargesRepository],
 })
 export class RatingModule {}

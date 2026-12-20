@@ -6,7 +6,7 @@ import {
   RECORD_USAGE_EVENT_JOB,
   SETTLE_ENQUEUE_TIMEOUT_MS,
 } from './metering.constants';
-import { UsageRater } from '../rating/usage-rater.service';
+import { SettlementService } from '../settlement/settlement.service';
 import { usageEventPayloadHash } from './usage-event-hash.util';
 import { UsageEvent } from './usage-event.types';
 import { UsageEventsRepository } from './usage-events.repository';
@@ -39,7 +39,7 @@ describe('UsageRecorder', () => {
       'insertIfAbsent' | 'findPayloadHash' | 'insertConflict' | 'transaction'
     >
   >;
-  let rater: { chargeEvent: jest.Mock };
+  let settlement: { settle: jest.Mock };
   const TX = { tx: true };
   const STORED = { occurredAt: new Date(EVENT.occurredAt) };
   let queue: { add: jest.Mock };
@@ -54,11 +54,11 @@ describe('UsageRecorder', () => {
       insertConflict: jest.fn().mockResolvedValue(true),
       transaction: jest.fn(<T>(fn: (tx: unknown) => Promise<T>) => fn(TX)),
     } as unknown as typeof repo;
-    rater = { chargeEvent: jest.fn().mockResolvedValue(undefined) };
+    settlement = { settle: jest.fn().mockResolvedValue(undefined) };
     queue = { add: jest.fn().mockResolvedValue({ id: EVENT.id }) };
     recorder = new UsageRecorder(
       repo as unknown as UsageEventsRepository,
-      rater as unknown as UsageRater,
+      settlement as unknown as SettlementService,
       queue as unknown as Queue,
     );
     warn = jest
@@ -77,7 +77,7 @@ describe('UsageRecorder', () => {
       expect(repo.transaction).toHaveBeenCalledTimes(1);
       expect(repo.insertIfAbsent).toHaveBeenCalledWith(EVENT, HASH, TX);
       // Rated with the STORED occurred_at, on the same transaction client.
-      expect(rater.chargeEvent).toHaveBeenCalledWith(
+      expect(settlement.settle).toHaveBeenCalledWith(
         TX,
         EVENT,
         STORED.occurredAt,
@@ -92,11 +92,11 @@ describe('UsageRecorder', () => {
         payloadHash: HASH,
       });
       await expect(recorder.record(EVENT)).resolves.toBe('duplicate');
-      expect(rater.chargeEvent).not.toHaveBeenCalled();
+      expect(settlement.settle).not.toHaveBeenCalled();
     });
 
     it('a rating error propagates (the transaction rolls the event back)', async () => {
-      rater.chargeEvent.mockRejectedValue(new Error('bad tiers'));
+      settlement.settle.mockRejectedValue(new Error('bad tiers'));
       await expect(recorder.record(EVENT)).rejects.toThrow('bad tiers');
     });
 

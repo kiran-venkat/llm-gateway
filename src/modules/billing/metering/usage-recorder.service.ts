@@ -11,7 +11,7 @@ import {
   SETTLE_JOB_ATTEMPTS,
   SETTLE_JOB_BACKOFF_MS,
 } from './metering.constants';
-import { UsageRater } from '../rating/usage-rater.service';
+import { SettlementService } from '../settlement/settlement.service';
 import { usageEventPayloadHash } from './usage-event-hash.util';
 import { RecordResult, UsageEvent } from './usage-event.types';
 import { UsageEventsRepository } from './usage-events.repository';
@@ -52,14 +52,14 @@ export class UsageRecorder {
 
   constructor(
     private readonly repo: UsageEventsRepository,
-    private readonly rater: UsageRater,
+    private readonly settlement: SettlementService,
     @InjectQueue(BILLING_SETTLE_QUEUE) private readonly settleQueue: Queue,
   ) {}
 
   /**
-   * Insert and rate the event once, in ONE transaction: insert the event;
-   * only if it was inserted, rate it (rate card effective at the stored
-   * occurred_at, period totals locked and advanced) and insert its charge.
+   * Insert and settle the event once, in ONE transaction: insert the event;
+   * only if it was inserted, settle it (charge, journal, reservation; lock
+   * order in SettlementService). Plan 6a.
    * A duplicate or conflict changes nothing but the conflict log. Throws on a
    * DB error, rolling everything back (the settle job relies on that to
    * retry). Safe to call any number of times with the same event.
@@ -69,7 +69,7 @@ export class UsageRecorder {
     const inserted = await this.repo.transaction(async (tx) => {
       const stored = await this.repo.insertIfAbsent(event, payloadHash, tx);
       if (stored === null) return false;
-      await this.rater.chargeEvent(tx, event, stored.occurredAt);
+      await this.settlement.settle(tx, event, stored.occurredAt);
       return true;
     });
     if (inserted) {

@@ -3,6 +3,7 @@ import { resetDb } from './helpers/db';
 import { bootApp, TestApp } from './helpers/app';
 import { flushRedis } from './helpers/redis';
 import { seedMockTenant, SeededMockTenant } from './helpers/seed';
+import { seedMockPricesAndDefaultCard } from './helpers/rate-card';
 import { bufferText, deltaContents, parseSse, SseEvent } from './helpers/sse';
 import { waitFor } from './helpers/wait';
 
@@ -53,6 +54,7 @@ describe('POST /v1/chat/completions with the mock provider', () => {
     await resetDb(t.prisma);
     await flushRedis(t.redis);
     tenant = await seedMockTenant(t.prisma);
+    await seedMockPricesAndDefaultCard(t.prisma);
   });
 
   // ── non-stream ──────────────────────────────────────────────────────────

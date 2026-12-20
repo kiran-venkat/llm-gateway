@@ -186,6 +186,15 @@ describe('GatewayService cache enqueue', () => {
       cacheQueue as never,
       costCalculator,
       { recordAfterResponse: jest.fn() } as never,
+      {
+        reserve: jest.fn().mockResolvedValue({
+          reservationId: 'res-1',
+          amountUcr: 1_000_000n,
+          availableUcr: 9_000_000n,
+          maxOutputTokens: 50,
+          promptTokenBound: 10,
+        }),
+      } as never,
     );
 
     return { svc, cacheQueue, usageQueue };

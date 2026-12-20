@@ -9,6 +9,7 @@ import { RateLimitModule } from '../rate-limit/rate-limit.module';
 import { CacheModule } from '../cache/cache.module';
 import { UsageModule } from '../usage/usage.module';
 import { MeteringModule } from '../billing/metering/metering.module';
+import { ReservationsModule } from '../billing/reservations/reservations.module';
 import { GatewayService } from './gateway.service';
 import { GatewayController } from './gateway.controller';
 
@@ -25,6 +26,7 @@ import { GatewayController } from './gateway.controller';
     CacheModule,
     UsageModule,
     MeteringModule,
+    ReservationsModule,
   ],
   providers: [GatewayService],
   controllers: [GatewayController],

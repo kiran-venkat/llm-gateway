@@ -93,8 +93,8 @@ describe('Ledger and wallet (slice 5)', () => {
     await t.drainQueues();
     await resetDb(t.prisma);
     await flushRedis(t.redis);
-    a = await seedMockTenant(t.prisma, 'ledger-a');
-    b = await seedMockTenant(t.prisma, 'ledger-b');
+    a = await seedMockTenant(t.prisma, 'ledger-a', { credits: null });
+    b = await seedMockTenant(t.prisma, 'ledger-b', { credits: null });
     await ledger().ensureTenantLedger(a.tenantId);
     await ledger().ensureTenantLedger(b.tenantId);
   });

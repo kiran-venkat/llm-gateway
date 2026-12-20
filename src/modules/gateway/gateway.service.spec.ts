@@ -2,6 +2,7 @@ import { Queue } from 'bull';
 import { Response } from 'express';
 import { GatewayService, RequestIds } from './gateway.service';
 import { UsageRecorder } from '../billing/metering/usage-recorder.service';
+import { ReservationService } from '../billing/reservations/reservation.service';
 import { UsageEvent } from '../billing/metering/usage-event.types';
 import { RouterService } from '../router/router.service';
 import { AdapterRegistry } from '../providers/registry/adapter.registry';
@@ -112,6 +113,7 @@ describe('GatewayService', () => {
   let mockStreamService: jest.Mocked<Pick<StreamService, 'proxy'>>;
   let mockUsageQueue: jest.Mocked<Pick<Queue, 'add'>>;
   let mockRecorder: { recordAfterResponse: jest.Mock };
+  let mockReservations: { reserve: jest.Mock };
   /** Usage events handed to the recorder, in order. */
   const events = (): UsageEvent[] =>
     mockRecorder.recordAfterResponse.mock.calls.map(
@@ -139,6 +141,15 @@ describe('GatewayService', () => {
     };
     mockUsageQueue = { add: jest.fn().mockResolvedValue({ id: 'job-1' }) };
     mockRecorder = { recordAfterResponse: jest.fn() };
+    mockReservations = {
+      reserve: jest.fn().mockResolvedValue({
+        reservationId: 'res-1',
+        amountUcr: 1_000_000n,
+        availableUcr: 9_000_000n,
+        maxOutputTokens: 50,
+        promptTokenBound: 10,
+      }),
+    };
 
     mockStreamService = {
       proxy: jest.fn().mockImplementation(async (opts) => {
@@ -159,6 +170,7 @@ describe('GatewayService', () => {
       { add: jest.fn().mockResolvedValue(undefined) } as unknown as Queue,
       mockCostCalculator,
       mockRecorder as unknown as UsageRecorder,
+      mockReservations as unknown as ReservationService,
     );
   });
 
@@ -623,6 +635,7 @@ describe('GatewayService', () => {
         cacheQueue as unknown as Queue,
         {} as CostCalculatorService,
         mockRecorder as unknown as UsageRecorder,
+        mockReservations as unknown as ReservationService,
       );
       const run = (outcome: StreamOutcome) => {
         proxyWith(outcome);

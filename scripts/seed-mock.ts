@@ -15,7 +15,10 @@
  *   ENCRYPTION_KEY, so a key change can never strand the tenant;
  * - upserts `model_pricing` for mock/mock-small and mock/mock-large so
  *   successful calls get costUsd > 0. The server loads prices at boot, so
- *   seed before starting it (or restart after seeding).
+ *   seed before starting it (or restart after seeding);
+ * - creates the tenant's ledger, sets default_max_tokens 50 and grants
+ *   MOCK_SEED_CREDITS (env, default 1000) credits once (idempotency key
+ *   grant:seed:<tenant id>).
  *
  * Safety: refuses unless DATABASE_URL points at localhost AND the database is
  * `llmgateway_billing_dev` or ends in `_test`. It never touches `llmgateway`.
@@ -27,6 +30,8 @@ import {
   isLocalHost,
   parseDatabaseUrl,
   upsertMockTenant,
+  seedMockBilling,
+  MOCK_SEED_CREDITS,
 } from './lib/mock-tenant';
 
 const ALLOWED_DATABASE = 'llmgateway_billing_dev';
@@ -100,6 +105,15 @@ async function main(): Promise<void> {
   const prisma = new PrismaClient();
   try {
     const seed = await upsertMockTenant(prisma, encryptionKey);
+    // MOCK_SEED_CREDITS overrides the one-time seed grant (e.g. '1' to reach
+    // a 402 quickly). The grant is idempotent per tenant: a re-run with the
+    // same value replays it; a different value is rejected (409), so reset
+    // the database to change it.
+    await seedMockBilling(
+      prisma,
+      seed.tenantId,
+      process.env.MOCK_SEED_CREDITS ?? MOCK_SEED_CREDITS,
+    );
     await upsertMockPricing(prisma);
     logger.log(`Database: ${database}`);
     logger.log(

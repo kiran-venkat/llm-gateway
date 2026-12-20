@@ -24,6 +24,11 @@ export interface MockScenario {
   slowMs?: number;
   noUsage: boolean;
   retryableOnce: boolean;
+  /**
+   * Extra completion tokens beyond max_tokens, to simulate hidden reasoning
+   * tokens (plan 4.7). The provider reports max_tokens + N completion tokens.
+   */
+  overrunTokens?: number;
 }
 
 export interface ParsedMockRequest {
@@ -73,6 +78,9 @@ export function parseMockRequest(messages: Message[]): ParsedMockRequest {
           break;
         case 'retryable_once':
           scenario.retryableOnce = true;
+          break;
+        case 'overrun':
+          scenario.overrunTokens = toNonNegativeInt(value) ?? 0;
           break;
         default:
           break;
@@ -173,7 +181,7 @@ export class MockAdapter implements IProviderAdapter {
     }
 
     const promptTokens = this.estimateTokens(messages);
-    const completionTokens = this.completionTokens(request);
+    const completionTokens = this.completionTokens(request, scenario);
 
     return {
       content: this.tokenWords(completionTokens).join(' '),
@@ -198,7 +206,7 @@ export class MockAdapter implements IProviderAdapter {
     }
 
     const promptTokens = this.estimateTokens(messages);
-    const completionTokens = this.completionTokens(request);
+    const completionTokens = this.completionTokens(request, scenario);
     const words = this.tokenWords(completionTokens);
     let yielded = 0;
 
@@ -273,8 +281,14 @@ export class MockAdapter implements IProviderAdapter {
     }
   }
 
-  private completionTokens(request: GatewayRequest): number {
-    return request.maxTokens ?? MOCK_DEFAULT_COMPLETION_TOKENS;
+  private completionTokens(
+    request: GatewayRequest,
+    scenario: MockScenario,
+  ): number {
+    return (
+      (request.maxTokens ?? MOCK_DEFAULT_COMPLETION_TOKENS) +
+      (scenario.overrunTokens ?? 0)
+    );
   }
 
   private tokenWords(count: number): string[] {

@@ -69,3 +69,63 @@ export function settlePostings(
   }
   return postings;
 }
+
+/**
+ * Settle with overrun (A > R, held reservation): Dr customer_reserved R ·
+ * Dr customer_available F · Dr write_off W · Cr revenue_usage A, where
+ * F + W = A − R (F is headroom, W is what the tenant cannot pay). Zero lines
+ * are left out.
+ */
+export function overrunSettlePostings(
+  charged: bigint,
+  reserved: bigint,
+  fromAvailable: bigint,
+  writtenOff: bigint,
+): PostingInput[] {
+  requirePositive('reservation', reserved);
+  requirePositive('charge', charged);
+  if (fromAvailable < 0n || writtenOff < 0n) {
+    throw new RangeError('overrun amounts must be >= 0 µcr');
+  }
+  if (reserved + fromAvailable + writtenOff !== charged) {
+    throw new RangeError(
+      `overrun does not balance: ${reserved} + ${fromAvailable} + ${writtenOff} != ${charged}`,
+    );
+  }
+  const postings: PostingInput[] = [
+    { code: 'customer_reserved', amount: reserved },
+  ];
+  if (fromAvailable > 0n) {
+    postings.push({ code: 'customer_available', amount: fromAvailable });
+  }
+  if (writtenOff > 0n) postings.push({ code: 'write_off', amount: writtenOff });
+  postings.push({ code: 'revenue_usage', amount: -charged });
+  return postings;
+}
+
+/**
+ * Settle with no held reservation (none, or expired): Dr customer_available
+ * F · Dr write_off W · Cr revenue_usage A, F + W = A. Zero lines are left out.
+ */
+export function directSettlePostings(
+  charged: bigint,
+  fromAvailable: bigint,
+  writtenOff: bigint,
+): PostingInput[] {
+  requirePositive('charge', charged);
+  if (fromAvailable < 0n || writtenOff < 0n) {
+    throw new RangeError('direct settle amounts must be >= 0 µcr');
+  }
+  if (fromAvailable + writtenOff !== charged) {
+    throw new RangeError(
+      `direct settle does not balance: ${fromAvailable} + ${writtenOff} != ${charged}`,
+    );
+  }
+  const postings: PostingInput[] = [];
+  if (fromAvailable > 0n) {
+    postings.push({ code: 'customer_available', amount: fromAvailable });
+  }
+  if (writtenOff > 0n) postings.push({ code: 'write_off', amount: writtenOff });
+  postings.push({ code: 'revenue_usage', amount: -charged });
+  return postings;
+}
