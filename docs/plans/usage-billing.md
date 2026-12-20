@@ -1,8 +1,8 @@
 # Plan: AI usage billing engine
 
-Status: **slice 3 done (local branch `feat/billing-s3-usage-events`, awaiting planning review), slice 4 next**
+Status: **slice 4 built (local branch `feat/billing-s4-rating`), awaiting planning review**
 Owner: Kiran. Plan/review chat: Claude (planning). Build chats: one per slice.
-Last updated: 2026-12-19
+Last updated: 2026-12-20
 
 > Build chats: read this whole file before you touch code. The section for
 > your slice is the contract. If you must deviate, do it, and list the
@@ -63,7 +63,7 @@ Last updated: 2026-12-19
 | # | Decision | Why |
 | --- | --- | --- |
 | D1 | **Unit of account: credits, stored as `BIGINT` micro-credits (µcr, 1 credit = 1,000,000 µcr).** No floats, no `DECIMAL` arithmetic in JS. APIs return credits as decimal strings (`"12.345678"`). | Integer maths is exact and fast; 1 µcr is far below any real price. |
-| D2 | **Credit conversion is a rate-card property.** The default card is seeded from `TOKENS_PER_CREDIT` (default 1000): a "1x" model costs 1 credit per 1000 tokens; other models get multipliers derived from `model_pricing` cost. `USD_PER_CREDIT` (default 0.001) is used only for postpaid invoices. | Lets you say "1 credit = N tokens" without hard-coding it in the ledger. |
+| D2 | **Credit conversion is a rate-card property.** Each rate-card item is a price in µcr per 1k tokens, so "1 credit = N tokens" is shown per model and direction (`N = 1e9 / ucr_per_1k`). The default card is seeded from `model_pricing`: `ucr_per_1k = round(usd_per_1k / USD_PER_CREDIT × 1e6)`, plus the card's markup. `USD_PER_CREDIT` (default 0.001) is the only global conversion (top-ups, invoices). *Revised 2026-12-19 (planning review of slice 3): the global `TOKENS_PER_CREDIT` is dropped; one N across models that differ 30x in cost is meaningless.* | Lets you say "1 credit = N tokens" per model without hard-coding it in the ledger. |
 | D3 | **Ledger of record = Postgres.** Wallet spend uses a single `UPDATE … SET balance = balance - x` guarded by a `CHECK (balance >= min_balance)` constraint, in the same transaction as the journal postings. Redis is not used for money. See §4.3. | Overspend becomes a database invariant, not an application promise. |
 | D4 | **Reserve before, settle after, release on failure.** Synchronous reserve on the hot path. This deliberately breaks ADR-002 ("never block the hot path with DB writes") for this one step; recorded as ADR-006 in slice 6. | "Overspend impossible" cannot be async. |
 | D5 | **If `max_tokens` is absent, the gateway injects a default** (`billing_accounts.default_max_tokens`, default 4096, capped by the model's limit) and passes it to the provider. Reservation = upper bound of prompt tokens + `max_tokens`, priced at the current tier. (User decision, 2026-12-19.) | Makes the reservation a true upper bound. Trade-off: long answers can stop at the cap with `finish_reason=length`. |
@@ -269,8 +269,8 @@ Status legend: ⬜ not started · 🟨 in progress · ✅ done · 🔁 needs fix
 | 1 | Mock provider + integration test harness | ✅ 2026-12-19, branch `feat/billing-s1-mock-harness` (local, not pushed). Reviewed: tsc, `test:int` 30/30 re-run by planning chat. Design per build prompt; see change log |
 | 2a | Token capture, gateway side (mock only): stream outcomes, deferred headers, abort on disconnect, failure metering, idempotent `UsageJob`, `test:int` in CI | ✅ reviewed (planning chat re-ran unit 599 + int 39/39); 2026-12-19, branch `feat/billing-s2a-token-capture` (local, not pushed; based on `feat/billing-s1-mock-harness`). CI job unverified until pushed. See change log |
 | 2b | Token capture, real adapters: OpenAI/Anthropic/Gemini stream usage + `signal` forwarding (SDKs mocked) | ✅ reviewed (planning chat re-ran tsc, unit 635 + int 39/39); 2026-12-19, branch `feat/billing-s2b-adapter-usage` (local, not pushed; based on `feat/billing-s2a-token-capture`). Real adapters verified with mocked SDKs only (no paid calls). See change log |
-| 3 | Usage events: idempotent metering on every path | ✅ 2026-12-19, branch `feat/billing-s3-usage-events` (local, not pushed; based on `feat/billing-s2b-adapter-usage`). Awaiting planning review. Unit 700 + int 59/59 (×2). See change log |
-| 4 | Rate cards and rating | ⬜ |
+| 3 | Usage events: idempotent metering on every path | ✅ 2026-12-19, branch `feat/billing-s3-usage-events` (local, not pushed; based on `feat/billing-s2b-adapter-usage`). Reviewed: planning chat re-ran tsc, unit 700 + int 59/59, read the migration and recorder. Unit 700 + int 59/59 (×2). See change log |
+| 4 | Rate cards and rating | ✅ 2026-12-20, branch `feat/billing-s4-rating` (local, not pushed; based on `feat/billing-s3-usage-events`). Unit 768 + int 72/72 (×2). Awaiting planning review. Deviations in change log (base line derived from the rounded total, same-transaction exception in the immutability trigger) |
 | 5 | Double-entry ledger + prepaid wallet (no hot-path wiring) | ⬜ |
 | 6 | Reserve / settle / release on the hot path | ⬜ |
 | 7 | Budgets and limits per tenant and per key | ⬜ |
@@ -378,11 +378,11 @@ or explicitly estimated token counts. This fixes defects 1, 2 and 7 for analytic
 
 **Migrations:** `rate_cards`, `rate_card_versions` (+ immutability trigger), `rate_card_items`, `usage_period_totals`, `usage_charges`.
 
-**Design:** `rate(eventTokens, versionItems, periodTotalsBefore, markupBps) → {input_ucr, output_ucr, markup_ucr, total_ucr}`, integer maths only, `ceil` once per event at the end. Tenant card falls back to the default card per model. Unknown model → event recorded, charge `billable=false`, recon finding later. Rating runs in the same transaction as the event insert (extends slice 3's transaction).
+**Design:** `rate(eventTokens, versionItems, periodTotalsBefore, markupBps) → {input_ucr, output_ucr, markup_ucr, total_ucr}`, integer maths only (`BigInt`). **Rounding is telescoped:** an event's charge = `ceilCum(after) − ceilCum(before)`, where `ceilCum(T)` is the exact cumulative price of the first T period tokens, rounded up to whole µcr. Rounding each event on its own would leave the sum up to 1 µcr per event away from the price of the total. Tenant card falls back to the default card per model. Unknown model → event recorded, charge `billable=false`, recon finding later. Rating runs in the same transaction as the event insert (extends slice 3's transaction).
 
 **Admin API:** `POST /api/v1/admin/rate-cards/:id/versions` (future `effective_from` only), `GET …/versions`, `GET /api/v1/billing/rate-card` (tenant's effective card).
 
-**Acceptance:** golden tests for tier-boundary crossing; **property test: for random token sequences, Σ incremental charges = rate(total) regardless of order**; a version scheduled at T prices calls that start at T−1ms old and at T new; editing an effective version is rejected by the DB; tier prices that increase are rejected.
+**Acceptance:** golden tests for tier-boundary crossing; **property test: for random token sequences, Σ incremental charges = rate(total) exactly, regardless of order (within one version)**; a version scheduled at T prices calls that start at T−1ms old and at T new; editing an effective version is rejected by the DB; tier prices that increase are rejected.
 
 **Tests:** unit (pure rating, property test with a seeded PRNG, no new dependency needed), integration (version switch, tenant override, unknown model).
 
@@ -488,7 +488,7 @@ Only claim what a script in the repo reproduces. Record results here as slices l
 | Stream failure metering coverage | % of midway failures/disconnects that yield an event (target 100%), exact vs estimated split | — |
 | Drift detection | `inject-drift.ts`: detection rate per drift type, false positives on clean data, time for 100k events | — |
 | Stripe sync accuracy | Σ meter quantity vs Σ ledger revenue per period (fake + one real test-mode run) | — |
-| Test count | before/after; unit vs integration vs concurrency | 514 unit before · after slice 1: 556 unit (39 suites) + 30 integration (3 suites) · after slice 2a: 599 unit (39 suites) + 39 integration (4 suites) · after slice 2b: 635 unit (40 suites, 3 skipped) + 39 integration (4 suites) · after slice 3: 700 unit (44 suites, 3 skipped) + 59 integration (5 suites, incl. a 200-concurrent-request run) |
+| Test count | before/after; unit vs integration vs concurrency | 514 unit before · after slice 1: 556 unit (39 suites) + 30 integration (3 suites) · after slice 2a: 599 unit (39 suites) + 39 integration (4 suites) · after slice 2b: 635 unit (40 suites, 3 skipped) + 39 integration (4 suites) · after slice 3: 700 unit (44 suites, 3 skipped) + 59 integration (5 suites, incl. a 200-concurrent-request run) · after slice 4: 768 unit (49 suites, 3 skipped; incl. a 600-case seeded property test of telescoped rating) + 72 integration (6 suites, incl. 100 concurrent `record()` calls across tier boundaries) |
 
 ---
 
@@ -689,3 +689,89 @@ Only claim what a script in the repo reproduces. Record results here as slices l
   - Manual check (`llmgateway_billing_dev`, mock only): 10 mixed calls → 10
     events, each with a `requests` row of the same id; a script bug first sent
     7 empty bodies (500 from the guard) and those left no events.
+- 2026-12-19 (planning review of slice 3): accepted as built. Notes for later slices:
+  - Slice 9 recon must expect gateway errors before the provider call to have a
+    `usage_events` row but no `requests` row, and must list `billing-settle` jobs
+    that exhausted their 10 attempts (Bull keeps failed jobs) as findings.
+  - Found and left outside billing: RateLimitGuard returns 500 on unparseable
+    bodies (guards run before validation), and `ProviderStatusService`'s probe
+    timer is never cleared (the jest open-handle warning).
+- 2026-12-19: decisions for **slice 4** (planning review of slice 3):
+  - **D2 revised:** no global `TOKENS_PER_CREDIT`; tokens-per-credit is derived
+    per model from the card price.
+  - **Telescoped rounding** (see slice 4 design), so the order-independence
+    property holds exactly, not just within n µcr.
+  - `record()` becomes one transaction: insert the event; only if inserted,
+    lock or create the `usage_period_totals` row (`INSERT … ON CONFLICT DO
+    UPDATE … RETURNING` the before values), rate, insert `usage_charges`, add
+    to the totals. A duplicate or conflict changes nothing.
+  - Periods are UTC calendar months of `occurred_at`.
+  - Charges: success, midstream and disconnect are billable (D12; the
+    `charge_partial_on_provider_error` switch waits for `billing_accounts` in
+    slice 6). Pre-output errors, cache hits and unknown models get a charge row
+    with `billable = false` and 0 µcr, so I4 (one charge per event) holds.
+    Only billable tokens advance `usage_period_totals`.
+  - No backfill of slice 3 events in this slice; the dev DB is recreated, and
+    unrated events become a slice 9 recon check.
+- 2026-12-20 (slice 4 built, branch `feat/billing-s4-rating`): rate cards and
+  rating. Deviations and notes for review:
+  - **The base / markup split is not the prompt's `ceilBase` telescope.** With
+    independently rounded `ceilBase(T)` and `ceilTotal(T)`, `ceilTotal − ceilBase`
+    is not monotone in T, so one event's markup line can be −1 µcr (0.5 µcr/token,
+    2000 bps, period total 2 → 3 tokens: base 1, total 0). No telescoped split can
+    keep both Σ base = ceilBase(S) and markup ≥ 0 on every event, because that one
+    event forces both. Built instead: total = ceilTotal telescoped (unchanged, the
+    money); cumulative base(T) = floor(ceilTotal(T) × 10000 / (10000 + m)),
+    markup(T) = ceilTotal(T) − base(T). Both are non-decreasing functions of
+    ceilTotal(T), so every line is ≥ 0 with no clamp, and Σ lines over any order of
+    events equals the cumulative lines of the sum exactly. Σ base lies in
+    [ceilBase(S) − 1, ceilBase(S)], and equals ceilBase(S) when markup is 0. The
+    property test (600 cases) asserts all of this; a golden test pins the
+    counterexample. **Proposed D-change for the planning chat:** state the base
+    line as "the pre-markup part of the rounded total".
+  - **Immutability trigger has a same-transaction exception:** a version is frozen
+    once `effective_from <= now()` *unless* the current transaction created it
+    (`xmin = pg_current_xact_id()::xid`). That is what lets a version and its items
+    be inserted together, and lets the seed write the backdated (2026-01-01) default
+    version. The DB does not police the effective_from of an INSERT; the API
+    enforces "future only" against the DB clock. An UPDATE that would move a future
+    version to a non-future effective_from is also rejected.
+  - **A model is priced by a card version only if it has both directions.** The
+    admin API rejects a model with one direction (422), and rating and the tenant
+    view treat a one-direction model as unpriced (fall back to the default). A
+    version is a complete price list: models it omits are not priced by that card
+    (on the default card they become `unknown_model`). The manual check shows this:
+    v2 of the default card priced only mock-small.
+  - **Lookup order in `record()`:** price lookup (read) → `usage_period_totals` upsert
+    (row lock) → charge insert. Unknown models and non-billable outcomes never touch
+    the totals. `zero_tokens` is decided before the lookup, so a 0-token event for
+    an unpriced model is `zero_tokens`, not `unknown_model`. Non-billable charges
+    store `rate_card_version_id = NULL`.
+  - **Extra DB guards:** CHECKs `billable = (non_billable_reason IS NULL)`,
+    non-billable → total 0, billable → version id NOT NULL, version ≥ 1. FKs to
+    tenants on rate_cards, usage_period_totals and usage_charges (ON DELETE RESTRICT).
+  - **Interactive transaction limits** for `record()`: maxWait 10s, timeout 15s
+    (Prisma defaults are 2s/5s; 100 concurrent events on one totals row queue on
+    the pool and the row lock).
+  - **Tenant view** (`GET /api/v1/billing/rate-card`) returns, per model:
+    `credits_per_1k_tokens` (list price, 6 decimals), `credits_per_1k_tokens_with_markup`
+    (exact, up to 10 decimals), `tokens_per_credit` (D2: 1e9 / ucr_per_1k, 6 decimals
+    truncated, null for a free tier) and `tokens_per_credit_with_markup`, plus
+    `usd_per_credit`. Admin version lists return `ucr_per_1k_tokens` as an integer
+    string (BIGINT-safe) next to `credits_per_1k_tokens`.
+  - **Admin extras:** `GET /api/v1/admin/rate-cards` (list cards; finds the default
+    card id); 404 for an unknown tenant or card; 409 for a second tenant card or a
+    second version at the same effective_from; 400 (ValidationPipe) for malformed
+    DTOs such as markup_bps > 100000; 422 only for tier rules and a non-future
+    effective_from.
+  - `USD_PER_CREDIT` is a Joi **string** (plain decimal, > 0, default "0.001"), so
+    no float ever touches it. `DEFAULT_MARKUP_BPS` is read and validated by the seed
+    only (it is not server config).
+  - Prisma models were added for the five tables. The partial unique index for the
+    single default card is hand-written SQL that Prisma does not model, so a future
+    `prisma migrate dev` diff would want to drop it; we only use `migrate deploy`.
+  - No change to `model_pricing` / CostCalculator / analytics (COGS only).
+  - Manual check (`llmgateway_billing_dev` recreated, mock only): 5 calls on v1,
+    version 2 scheduled 4s ahead through the admin API, 5 calls on v2 → 10 events,
+    10 charges, totals = billable tokens only.
+
