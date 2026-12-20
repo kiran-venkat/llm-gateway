@@ -1,6 +1,6 @@
 # Plan: AI usage billing engine
 
-Status: **slice 5 built (local branch `feat/billing-s5-ledger-wallet`), awaiting planning review**
+Status: **slice 6a built (local branch `feat/billing-s6a-reserve-settle`), awaiting planning review**
 Owner: Kiran. Plan/review chat: Claude (planning). Build chats: one per slice.
 Last updated: 2026-12-20
 
@@ -272,7 +272,7 @@ Status legend: ⬜ not started · 🟨 in progress · ✅ done · 🔁 needs fix
 | 3 | Usage events: idempotent metering on every path | ✅ 2026-12-19, branch `feat/billing-s3-usage-events` (local, not pushed; based on `feat/billing-s2b-adapter-usage`). Reviewed: planning chat re-ran tsc, unit 700 + int 59/59, read the migration and recorder. Unit 700 + int 59/59 (×2). See change log |
 | 4 | Rate cards and rating | ✅ 2026-12-20, branch `feat/billing-s4-rating` (local, not pushed; based on `feat/billing-s3-usage-events`). Unit 768 + int 72/72 (×2). Reviewed (planning chat re-ran tsc, unit 768 + int 72/72, read triggers + rating). Fix-up done 2026-12-20 (a new version must re-list every model of the latest version or name it in `remove_models`; append-only timeline): unit 783 + int 76/76 (×2); fix-up reviewed by planning chat. Deviations in change log (base line derived from the rounded total, same-transaction exception in the immutability trigger) |
 | 5 | Double-entry ledger + prepaid wallet (no hot-path wiring) | ✅ 2026-12-20, branch `feat/billing-s5-ledger-wallet` (local, not pushed; based on `feat/billing-s4-rating` incl. its fix-up). Unit 849 + int 104/104 (×2); reviewed (planning chat re-ran tsc, unit 849 + int 104/104, read the triggers). 500 parallel reserves vs 100 credits: 100 ok / 400 `insufficient_credits` / 0 deadlocks, ×3. Deviations in change log (trigger lock is `FOR NO KEY UPDATE`, extra `ledger_accounts` guard) |
-| 6a | Reserve / settle / release on the hot path: all logic (reserve, settle incl. overrun and direct settle, release, sweeper, fail-closed, `max_tokens` injection, 402) + functional tests | ⬜ |
+| 6a | Reserve / settle / release on the hot path: all logic (reserve, settle incl. overrun and direct settle, release, sweeper, fail-closed, `max_tokens` injection, 402) + functional tests | ✅ 2026-12-20, branch `feat/billing-s6a-reserve-settle` (local, not pushed; based on `feat/billing-s5-ledger-wallet`, not yet merged into main). Unit 871 + int 124/124 (×2). Deviations in change log (`zero_amount` reason, adapter lookup before reserve, mock seed `default_max_tokens` 50, reservation guard trigger) |
 | 6b | Proof and measurement: 1,000 × 20 concurrency run, replay (I9), kill-switch scenarios, invariant SQL checks, `bench-reserve.ts`, ADR-006, §6 numbers | ⬜ |
 | 7 | Budgets and limits per tenant and per key | ⬜ |
 | 8 | Postpaid: Stripe meters, invoices, webhook inbox | ⬜ |
@@ -489,7 +489,7 @@ Only claim what a script in the repo reproduces. Record results here as slices l
 | Stream failure metering coverage | % of midway failures/disconnects that yield an event (target 100%), exact vs estimated split | — |
 | Drift detection | `inject-drift.ts`: detection rate per drift type, false positives on clean data, time for 100k events | — |
 | Stripe sync accuracy | Σ meter quantity vs Σ ledger revenue per period (fake + one real test-mode run) | — |
-| Test count | before/after; unit vs integration vs concurrency | 514 unit before · after slice 1: 556 unit (39 suites) + 30 integration (3 suites) · after slice 2a: 599 unit (39 suites) + 39 integration (4 suites) · after slice 2b: 635 unit (40 suites, 3 skipped) + 39 integration (4 suites) · after slice 3: 700 unit (44 suites, 3 skipped) + 59 integration (5 suites, incl. a 200-concurrent-request run) · after slice 4: 768 unit (49 suites, 3 skipped; incl. a 600-case seeded property test of telescoped rating) + 72 integration (6 suites, incl. 100 concurrent `record()` calls across tier boundaries) · after the slice 4 fix-up: 783 unit (50 suites, 3 skipped) + 76 integration (6 suites) · after slice 5: 849 unit (54 suites, 3 skipped) + 104 integration (7 suites, incl. 3 × 500 parallel ledger entries and a 200-entry mixed run) |
+| Test count | before/after; unit vs integration vs concurrency | 514 unit before · after slice 1: 556 unit (39 suites) + 30 integration (3 suites) · after slice 2a: 599 unit (39 suites) + 39 integration (4 suites) · after slice 2b: 635 unit (40 suites, 3 skipped) + 39 integration (4 suites) · after slice 3: 700 unit (44 suites, 3 skipped) + 59 integration (5 suites, incl. a 200-concurrent-request run) · after slice 4: 768 unit (49 suites, 3 skipped; incl. a 600-case seeded property test of telescoped rating) + 72 integration (6 suites, incl. 100 concurrent `record()` calls across tier boundaries) · after the slice 4 fix-up: 783 unit (50 suites, 3 skipped) + 76 integration (6 suites) · after slice 5: 849 unit (54 suites, 3 skipped) + 104 integration (7 suites, incl. 3 × 500 parallel ledger entries and a 200-entry mixed run) · after slice 6a: 871 unit (57 suites, 3 skipped; incl. a 600-case seeded property test that the reservation bounds the charge) + 124 integration (8 suites, incl. 100 concurrent requests on a 60-credit wallet and 50 settle-vs-sweeper races) |
 
 ---
 
@@ -964,4 +964,72 @@ Only claim what a script in the repo reproduces. Record results here as slices l
   - I4 is amended: every **billable** charge has exactly one settle journal
     (`usage_charges.journal_entry_id`, CHECK added `NOT VALID` for pre-slice-6
     rows).
-
+- 2026-12-20: **slice 6a built** on `feat/billing-s6a-reserve-settle` (from
+  `feat/billing-s5-ledger-wallet`, which is not merged into main). Unit 849 →
+  871 (57 suites, 3 skipped); `test:int` 104 → 124 (8 suites), two full runs
+  green; tsc, `lint:ci`, build green. What was built, per the decisions above:
+  - `reservations` table (migration `20261220130000_billing_reservations`):
+    `usage_event_id` UNIQUE (no FK: the event is written after the response),
+    `amount_ucr > 0`, the bounds used, status `held|settled|released|expired`,
+    `expires_at`, `resolved_at` (NULL ⇔ held), `written_off_ucr` (only on
+    settled), `reserve_entry_id` composite FK to `journal_entries(id,
+    tenant_id)`; partial index on held rows by `expires_at` for the sweeper.
+    `usage_charges.journal_entry_id` (composite FK) + the I4 CHECK `NOT VALID`;
+    reason CHECK now also allows `partial_waived` and `zero_amount`.
+  - `ReservationService.reserve()` (`billing/reservations/`) runs in
+    `GatewayService` after routing and the adapter lookup, before the API-key
+    decrypt and the provider call. One transaction: lock the tenant's accounts
+    (id order, `FOR NO KEY UPDATE`) → post `reserve:{usage_event_id}` → insert
+    the reservation. `reservationBound()` = `rateEvent()` at the current period
+    totals with the prompt bound and `max_tokens`, + 2 µcr; the injected
+    `max_tokens` is what is sent to the provider.
+  - `SettlementService.settle()` (`billing/settlement/`) replaces the slice-4
+    `UsageRater.chargeEvent()` call inside `UsageRecorder.record()`: same
+    transaction as the event insert, lock order accounts → reservation →
+    period totals; pure `planSettlement()` picks release / settle / overrun /
+    direct. Idempotency keys `settle:{id}`, `release:{id}`, `expire:{res id}`.
+  - `ReservationSweeper`: `@Cron` every minute adds a `reservation-sweep` Bull
+    job; `sweepOnce()` expires up to 500 overdue held reservations, one
+    transaction each, `FOR UPDATE SKIP LOCKED` after the account locks.
+  - Mock: `[[mock:overrun=N]]` returns `max_tokens + N` completion tokens.
+    Seeds (`seedMockBilling`) provision the ledger, set
+    `default_max_tokens = 50` and grant 1,000 credits (`MOCK_SEED_CREDITS` env
+    overrides it in `seed-mock.ts`); test helper `seedMockTenant(…, { credits })`.
+  - **Deviations / additions:**
+    - New non-billable reason **`zero_amount`**: a billable outcome that rates
+      to 0 µcr (e.g. 0 tokens) has no settle journal, so I4 would fail; it is
+      recorded as non-billable instead.
+    - **Adapter lookup before reserve:** routing and `adapterRegistry.get()`
+      run first, so an unregistered/disabled provider stays 404 (metered, no
+      reservation). The API-key decrypt runs after reserve; its failure is
+      metered as a pre-output error and the settle releases the reservation.
+    - `X-Credits-Available` is **spendable** (available − min_balance) after
+      the reservation, same as the wallet's `spendable`.
+    - A held reservation past `expires_at` is settled normally if the settle
+      gets the lock first (the TTL only matters to the sweeper). If the sweeper
+      wins, the event is direct-settled. Tested 50× each way.
+    - Extra DB guard `reservations_guard`: no DELETE, immutable identity/amount
+      /`expires_at` columns, terminal status cannot change. `usage_charges`
+      FK is composite with `tenant_id`.
+    - `UsageRater` is now `rate(db, event, periodStart, price)`; the price
+      (reservation's version via `findVersionPrice`, else effective card) is
+      chosen by the settlement. Its old unit tests were rewritten.
+    - Mock seeds set `default_max_tokens = 50`, so mock responses now always
+      have `finish_reason: "length"` and 50 completion tokens unless the
+      request sets `max_tokens`.
+    - No model output-limit table: `max_tokens` is not capped at the model's
+      limit (TODO in `reservation.service.ts`).
+    - `scripts/seed-dev.ts` is not changed: real-provider dev tenants need a
+      grant (README).
+    - Tests: `usage-events` "no provider config" case reworked (the default
+      card now has no price for it → 422); token-capture/usage-events seed a
+      default rate card and pin `model_pricing.valid_from`; `drainQueues()`
+      also waits for idle DB backends (settle runs after the response).
+  - Manual check (`llmgateway_billing_dev` recreated, mock only,
+    `MOCK_SEED_CREDITS=1`): success 200 with `X-Credits-Reserved: 0.100202`,
+    `X-Credits-Available: 0.899798`; overrun (`overrun=30`, R 0.112202,
+    A 0.145800) took 0.033598 from headroom; 8 more 200s, then 402
+    `insufficient_credits` (required 0.098402, available 0.032800); unknown
+    model → 422 `model_not_priced`. Ledger: grants 1,000,000 = revenue
+    967,200 + available 32,800 µcr, reserved 0; 10 reservations settled,
+    0 written off.

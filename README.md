@@ -178,7 +178,9 @@ enabled with `NODE_ENV=production`.
 - Models: any `mock-*` name, e.g. `mock-small`, `mock-large`.
 - Prompt tokens: `ceil(chars of all message contents / 4)` (directives excluded).
 - Completion: `max_tokens` (default 50) words `tok1 tok2 …`; streams one SSE
-  chunk per token. The final internal stream chunk carries `usage`.
+  chunk per token. The gateway always sends `max_tokens` (the request's, else
+  the tenant's `default_max_tokens`, 50 for seeded mock tenants), so mock
+  replies end with `finish_reason: "length"`. The final internal stream chunk carries `usage`.
 
 Put scenario directives in the **last user message** (several are allowed;
 they are stripped before counting tokens):
@@ -191,6 +193,7 @@ they are stripped before counting tokens):
 | `[[mock:slow=MS]]` | Wait MS between stream chunks, or once before a non-stream reply |
 | `[[mock:no_usage]]` | Final stream chunk carries no usage |
 | `[[mock:retryable_once]]` | Non-stream: first attempt fails retryably, the gateway's retry succeeds |
+| `[[mock:overrun=N]]` | Returns `max_tokens + N` completion tokens (ignores the limit), to exercise a settle above the reservation |
 
 ### Billing dev environment (manual testing with the mock, port 3100)
 
@@ -213,7 +216,10 @@ npm run dev:billing:migrate
 #    2026-01-01, markup DEFAULT_MARKUP_BPS (default 2000 = 20%), one tier per
 #    model and direction priced round(usd_per_1k / USD_PER_CREDIT × 1e6) µcr
 #    per 1k (USD_PER_CREDIT default 0.001). Safe to run again at any time;
-#    an existing default card is left alone.
+#    an existing default card is left alone. It also creates the tenant's
+#    ledger, sets default_max_tokens = 50 and grants 1,000 credits once
+#    (MOCK_SEED_CREDITS=1 npm run dev:billing:seed grants 1 instead, to reach
+#    a 402 quickly; changing it on a re-run is a 409, so reset the DB).
 npm run dev:billing:seed
 
 # 3. Build and start on :3100 (seed before starting: prices load at boot)
@@ -285,6 +291,9 @@ curl "localhost:3100/api/v1/billing/ledger?limit=20" -H "Authorization: Bearer $
 # Balances per ledger account (µcr; kept by a trigger on ledger_postings):
 psql -h localhost -U gateway llmgateway_billing_dev -c \
   "SELECT code, balance, min_balance FROM ledger_accounts WHERE tenant_id = '$TENANT' ORDER BY code;"
+# Reservations (one per non-cached call; held → settled | released | expired):
+psql -h localhost -U gateway llmgateway_billing_dev -c \
+  'SELECT status, count(*), sum(amount_ucr), sum(written_off_ucr) FROM reservations GROUP BY 1;'
 ```
 
 Lost the API key? A re-run of the seed does not print it again (raw keys are
@@ -298,6 +307,35 @@ curl localhost:3100/api/v1/keys -H 'Authorization: Bearer billing-dev-admin-secr
 `scripts/seed-mock.ts` refuses any database that is not on localhost or not
 named `llmgateway_billing_dev` / `*_test`. Starting the server rewrites
 `openapi.json`; discard that change.
+
+### Credits: reserve, settle, release
+
+Every non-cached `POST /v1/chat/completions` reserves credits before the
+provider is called, and is settled after the response. There is no switch
+to turn this off.
+
+- **Reservation:** an upper bound of the charge: the prompt bound (UTF-8
+  bytes + 8 per message) and `max_tokens` priced with the tenant's rate card
+  at the current period totals. If the request has no `max_tokens`, the
+  tenant's `default_max_tokens` is used **and sent to the provider**.
+- **Headers** on success (JSON and SSE): `X-Credits-Reserved` (the amount
+  held) and `X-Credits-Available` (spendable after the hold). The final
+  charge is not a header (settle runs after the response); look it up by
+  `X-Usage-Event-Id` in `GET /api/v1/billing/ledger` (`settle:<id>`).
+- **402 `insufficient_credits`** (`required_credits`, `available_credits`):
+  not enough spendable credit for the reservation. **422
+  `model_not_priced`**: no rate-card price for the resolved model. In both
+  cases the provider is not called and nothing is metered.
+- **Settle:** charge ≤ hold → the rest is released; charge > hold (overrun)
+  → the extra comes from available credit, and anything beyond that is
+  written off (the balance never goes below `min_balance`); a pre-output
+  error → full release. Cache hits reserve and charge nothing.
+- **Sweeper:** every minute, held reservations older than
+  `RESERVATION_TTL_SECONDS` (default 900) are released (`expired`). A late
+  event is then charged directly from available credit.
+- **Existing tenants need a grant** (`POST /api/v1/admin/tenants/:id/credits`)
+  before they can make calls; until then every call is 402. The mock seeds
+  and test helpers grant credits.
 
 ### Adding a new provider
 
