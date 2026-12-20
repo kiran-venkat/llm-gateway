@@ -208,8 +208,12 @@ createdb -h localhost -U gateway llmgateway_billing_dev
 npm run dev:billing:migrate
 
 # 2. Seed: tenant, API key (printed only when created), mock provider config
-#    re-encrypted with the current ENCRYPTION_KEY, mock model_pricing.
-#    Safe to run again at any time.
+#    re-encrypted with the current ENCRYPTION_KEY, mock model_pricing, then
+#    the default rate card (scripts/seed-rate-card.ts): version 1 effective
+#    2026-01-01, markup DEFAULT_MARKUP_BPS (default 2000 = 20%), one tier per
+#    model and direction priced round(usd_per_1k / USD_PER_CREDIT × 1e6) µcr
+#    per 1k (USD_PER_CREDIT default 0.001). Safe to run again at any time;
+#    an existing default card is left alone.
 npm run dev:billing:seed
 
 # 3. Build and start on :3100 (seed before starting: prices load at boot)
@@ -232,6 +236,30 @@ psql -h localhost -U gateway llmgateway_billing_dev -c \
 # Billing source of truth (one row per metered request; id = X-Usage-Event-Id)
 psql -h localhost -U gateway llmgateway_billing_dev -c \
   'SELECT outcome, usage_source, count(*) FROM usage_events GROUP BY 1,2 ORDER BY 1;'
+# One charge per event (µcr, 1 credit = 1,000,000 µcr)
+psql -h localhost -U gateway llmgateway_billing_dev -c \
+  'SELECT e.outcome, c.billable, c.non_billable_reason, v.version, c.total_ucr
+   FROM usage_events e JOIN usage_charges c ON c.usage_event_id = e.id
+   LEFT JOIN rate_card_versions v ON v.id = c.rate_card_version_id ORDER BY e.occurred_at;'
+
+# 6. Rate cards. The tenant's effective prices (credits as decimal strings):
+curl localhost:3100/api/v1/billing/rate-card -H "Authorization: Bearer $KEY"
+# Admin: find the default card id, then schedule a new price version. It must
+# start in the future and list EVERY model it prices (both directions; per
+# direction tiers start at 0, starts increase, prices never increase).
+# Effective versions are immutable (DB trigger).
+ADMIN='Authorization: Bearer billing-dev-admin-secret'
+curl localhost:3100/api/v1/admin/rate-cards -H "$ADMIN"
+curl localhost:3100/api/v1/admin/rate-cards/<card id>/versions -H "$ADMIN" \
+  -H 'Content-Type: application/json' -d '{
+    "effective_from":"2027-01-01T00:00:00Z","markup_bps":1500,"items":[
+     {"provider":"mock","model":"mock-small","direction":"input","tier_start_tokens":0,"ucr_per_1k_tokens":400000},
+     {"provider":"mock","model":"mock-small","direction":"output","tier_start_tokens":0,"ucr_per_1k_tokens":1200000},
+     {"provider":"mock","model":"mock-small","direction":"output","tier_start_tokens":1000000,"ucr_per_1k_tokens":1000000}]}'
+curl localhost:3100/api/v1/admin/rate-cards/<card id>/versions -H "$ADMIN"
+# A tenant-specific card (models it does not price fall back to the default):
+curl localhost:3100/api/v1/admin/rate-cards -H "$ADMIN" \
+  -H 'Content-Type: application/json' -d '{"tenant_id":"<tenant id>","name":"Negotiated"}'
 ```
 
 Lost the API key? A re-run of the seed does not print it again (raw keys are

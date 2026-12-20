@@ -622,6 +622,29 @@ rejected by guards or validation. The `UsageJob` → `requests`/`usage_daily`
 flow is analytics only. Do not key billing on the client id, and do not
 UPDATE or DELETE usage_events (tests clean up with TRUNCATE).
 
+### Rating is telescoped integer maths inside the record transaction; versions immutable once effective
+
+Date: Billing slice 4
+Reason: `UsageRecorder.record()` is ONE interactive transaction: insert the
+usage event; only if it was inserted, `UsageRater` looks up the rate-card
+version effective at the event's STORED `occurred_at` (tenant card if it
+prices the model in both directions, else the default card, else
+`unknown_model`), locks and advances `usage_period_totals` with
+`INSERT … ON CONFLICT DO UPDATE … RETURNING` (before = new − event), rates,
+and inserts the append-only `usage_charges` row. A duplicate or conflict
+touches nothing; a rating error rolls the event back too, so "event exists"
+⇔ "event rated" (I4). Rating (`billing/rating/rating.ts`) is pure BigInt:
+each line is cumulative(after) − cumulative(before) over period-to-date
+tokens, with total = ceil(exactCum × (10000+m) / 1e7) and
+base = floor(total × 10000 / (10000+m)), so per-event charges sum exactly to
+the price of the period total in any order and markup is never negative.
+Do not round per event, and do not compute base as its own ceil (that makes
+the markup line go negative). Rate-card versions are immutable once
+`effective_from <= now()` (trigger), except inside the transaction that
+created them; new prices are a new future version via
+`POST /api/v1/admin/rate-cards/:id/versions`. A version is a complete price
+list. Customer prices live only in rate cards; `model_pricing` stays COGS.
+
 ## Current Phase
 
 V1 COMPLETE (T01–T56). V2 IN PROGRESS.
