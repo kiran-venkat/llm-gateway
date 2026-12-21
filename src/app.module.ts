@@ -13,6 +13,7 @@ import { AnalyticsModule } from './modules/analytics/analytics.module';
 import { HealthModule } from './health/health.module';
 import { RatingModule } from './modules/billing/rating/rating.module';
 import { WalletModule } from './modules/billing/wallet/wallet.module';
+import { InvariantsModule } from './modules/billing/invariants/invariants.module';
 
 @Module({
   imports: [
@@ -40,6 +41,7 @@ import { WalletModule } from './modules/billing/wallet/wallet.module';
     AnalyticsModule,
     RatingModule,
     WalletModule,
+    InvariantsModule,
     HealthModule,
   ],
 })
