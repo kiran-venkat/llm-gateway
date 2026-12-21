@@ -89,11 +89,14 @@ Last updated: 2026-12-20
 client
   │
   ▼
-RequestId → Auth → RateLimit → BillingGuard ──(402 insufficient_credits / budget_exceeded)
-                                   │  1 txn: lock wallet row, budget rows;
-                                   │  reserve R µcr; insert reservation(held)
+RequestId → Auth → RateLimit → CacheInterceptor (hit → cache_hit event, no reservation)
                                    ▼
-                        CacheInterceptor → GatewayService → adapter (AbortSignal)
+                        GatewayService: route → price (422 model_not_priced) →
+                                   │  1 txn: lock wallet accounts, budget rows;
+                                   │  reserve R µcr (402 insufficient_credits / budget_exceeded);
+                                   │  insert reservation(held)
+                                   ▼
+                        adapter (AbortSignal)
                                    │
                          res.end() │  (client is done)
                                    ▼
@@ -186,7 +189,7 @@ Journal shapes (Dr = debit, Cr = credit; all accounts are the tenant's):
 - I1 Every journal entry sums to 0.
 - I2 For every account, `balance` = signed sum of its postings.
 - I3 `customer_available.balance >= min_balance` at every commit (DB-enforced).
-- I4 Every usage event has exactly one charge row, and each charge has exactly one settle journal.
+- I4 Every usage event has exactly one charge row, and each **billable** charge has exactly one settle journal (non-billable reasons incl. `zero_amount`, `partial_waived` have none). *(Amended in slice 6.)*
 - I5 Every reservation ends `settled`, `released` or `expired`, never `held` past `expires_at` + sweeper interval.
 - I6 Per tenant: `revenue_usage` = Σ `usage_charges.total_ucr` where billable.
 - I7 `budget_periods.reserved_ucr` = Σ held reservations in scope; `spent_ucr` = Σ settled charges in scope.
@@ -272,7 +275,7 @@ Status legend: ⬜ not started · 🟨 in progress · ✅ done · 🔁 needs fix
 | 3 | Usage events: idempotent metering on every path | ✅ 2026-12-19, branch `feat/billing-s3-usage-events` (local, not pushed; based on `feat/billing-s2b-adapter-usage`). Reviewed: planning chat re-ran tsc, unit 700 + int 59/59, read the migration and recorder. Unit 700 + int 59/59 (×2). See change log |
 | 4 | Rate cards and rating | ✅ 2026-12-20, branch `feat/billing-s4-rating` (local, not pushed; based on `feat/billing-s3-usage-events`). Unit 768 + int 72/72 (×2). Reviewed (planning chat re-ran tsc, unit 768 + int 72/72, read triggers + rating). Fix-up done 2026-12-20 (a new version must re-list every model of the latest version or name it in `remove_models`; append-only timeline): unit 783 + int 76/76 (×2); fix-up reviewed by planning chat. Deviations in change log (base line derived from the rounded total, same-transaction exception in the immutability trigger) |
 | 5 | Double-entry ledger + prepaid wallet (no hot-path wiring) | ✅ 2026-12-20, branch `feat/billing-s5-ledger-wallet` (local, not pushed; based on `feat/billing-s4-rating` incl. its fix-up). Unit 849 + int 104/104 (×2); reviewed (planning chat re-ran tsc, unit 849 + int 104/104, read the triggers). 500 parallel reserves vs 100 credits: 100 ok / 400 `insufficient_credits` / 0 deadlocks, ×3. Deviations in change log (trigger lock is `FOR NO KEY UPDATE`, extra `ledger_accounts` guard) |
-| 6a | Reserve / settle / release on the hot path: all logic (reserve, settle incl. overrun and direct settle, release, sweeper, fail-closed, `max_tokens` injection, 402) + functional tests | ✅ 2026-12-20, branch `feat/billing-s6a-reserve-settle` (local, not pushed; based on `feat/billing-s5-ledger-wallet`, not yet merged into main). Unit 871 + int 124/124 (×2). Deviations in change log (`zero_amount` reason, adapter lookup before reserve, mock seed `default_max_tokens` 50, reservation guard trigger) |
+| 6a | Reserve / settle / release on the hot path: all logic (reserve, settle incl. overrun and direct settle, release, sweeper, fail-closed, `max_tokens` injection, 402) + functional tests | ✅ 2026-12-20, branch `feat/billing-s6a-reserve-settle` (local, not pushed; based on `feat/billing-s5-ledger-wallet`, not yet merged into main). Unit 871 + int 124/124 (×2). Deviations in change log (`zero_amount` reason, adapter lookup before reserve, mock seed `default_max_tokens` 50, reservation guard trigger); reviewed (planning chat re-ran tsc, unit 871 + int 124/124, checked settle lock order and the cache-key/max_tokens interaction) |
 | 6b | Proof and measurement: 1,000 × 20 concurrency run, replay (I9), kill-switch scenarios, invariant SQL checks, `bench-reserve.ts`, ADR-006, §6 numbers | ⬜ |
 | 7 | Budgets and limits per tenant and per key | ⬜ |
 | 8 | Postpaid: Stripe meters, invoices, webhook inbox | ⬜ |
@@ -1033,3 +1036,27 @@ Only claim what a script in the repo reproduces. Record results here as slices l
     model → 422 `model_not_priced`. Ledger: grants 1,000,000 = revenue
     967,200 + available 32,800 µcr, reserved 0; 10 reservations settled,
     0 written off.
+- 2026-12-20: **Stripe accounts are invite-only in India** (Stripe support page),
+  so a test-mode account may not be available. Decision for slice 8: build it
+  fully behind a `BillingProviderGateway` port, with (1) `FakeStripeGateway`
+  for automated tests, (2) the real Stripe adapter (official `stripe` SDK),
+  contract-tested against `stripe-mock` (Homebrew, no Docker; slice 8 first
+  checks that it supports `/v1/billing/meter_events`, else it falls back to
+  the fake), with webhook signature verification exercised via the SDK's
+  `generateTestHeaderString`, and (3) an optional real test-mode run if the
+  user gets an invite or Developer-role access to someone's account. No
+  signing up under another country. The §6 "Stripe sync accuracy" row then
+  reads "fake + stripe-mock contract" unless (3) happens.
+- 2026-12-20 (planning review of 6a): accepted. §3.1 flow and I4 updated to
+  match the slice 6 decisions (reserve in GatewayService after the cache miss;
+  `X-Credits-Charged` dropped; I4 covers billable charges only). Checked:
+  the cache key is computed from the original body in CacheInterceptor and
+  passed through, so `max_tokens` injection does not break cache hits (a
+  change to `default_max_tokens` can serve answers cached under the old
+  default; accepted). Decisions for **6b**: invariant checks are production
+  code in `billing/invariants/` (slice 9 recon reuses them); the headline run
+  is `npm run test:concurrency` (not part of `test:int`); a real SIGKILL crash
+  test on a child process; a Redis Lua check-and-decrement baseline in the
+  bench so the §4.3 comparison is measured, not asserted; a bug found by 6b
+  is fixed in its own `fix(billing)` commit and reported.
+
