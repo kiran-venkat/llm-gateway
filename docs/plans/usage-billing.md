@@ -1,8 +1,8 @@
 # Plan: AI usage billing engine
 
-Status: **slice 6a built (local branch `feat/billing-s6a-reserve-settle`), awaiting planning review**
+Status: **slice 6b built (local branch `feat/billing-s6b-proof`), awaiting planning review**
 Owner: Kiran. Plan/review chat: Claude (planning). Build chats: one per slice.
-Last updated: 2026-12-20
+Last updated: 2026-12-21
 
 > Build chats: read this whole file before you touch code. The section for
 > your slice is the contract. If you must deviate, do it, and list the
@@ -223,7 +223,7 @@ Journal shapes (Dr = debit, Cr = credit; all accounts are the tenant's):
 | Atomicity | Row lock on the wallet row; CHECK enforced at commit | Lua script runs atomically |
 | Durability | WAL, synchronous commit | AOF `everysec` can lose ~1s of writes; a failover can lose more |
 | Same transaction as ledger postings | Yes, by construction | No. Needs a second write to Postgres, so drift exists by design and must be reconciled forever |
-| Throughput on one hot wallet | Serialized per wallet; roughly 1–5k reserves/s locally (to be measured) | Much higher (~50k+/s) |
+| Throughput on one hot wallet | Serialized per wallet. **Measured (6b, ADR-006): 243–366 reserve + settle pairs/s**, reserve p50 1.35 ms uncontended (the 1–5k/s guess was ~10× high) | **Measured: 4.7k–40k/s**, p50 0.11–1.19 ms |
 | Failure mode | Lock contention → latency | Silent money loss or double-spend after a Redis failover |
 
 **Pick Postgres.** Throughput of one tenant's wallet is bounded by that
@@ -276,7 +276,7 @@ Status legend: ⬜ not started · 🟨 in progress · ✅ done · 🔁 needs fix
 | 4 | Rate cards and rating | ✅ 2026-12-20, branch `feat/billing-s4-rating` (local, not pushed; based on `feat/billing-s3-usage-events`). Unit 768 + int 72/72 (×2). Reviewed (planning chat re-ran tsc, unit 768 + int 72/72, read triggers + rating). Fix-up done 2026-12-20 (a new version must re-list every model of the latest version or name it in `remove_models`; append-only timeline): unit 783 + int 76/76 (×2); fix-up reviewed by planning chat. Deviations in change log (base line derived from the rounded total, same-transaction exception in the immutability trigger) |
 | 5 | Double-entry ledger + prepaid wallet (no hot-path wiring) | ✅ 2026-12-20, branch `feat/billing-s5-ledger-wallet` (local, not pushed; based on `feat/billing-s4-rating` incl. its fix-up). Unit 849 + int 104/104 (×2); reviewed (planning chat re-ran tsc, unit 849 + int 104/104, read the triggers). 500 parallel reserves vs 100 credits: 100 ok / 400 `insufficient_credits` / 0 deadlocks, ×3. Deviations in change log (trigger lock is `FOR NO KEY UPDATE`, extra `ledger_accounts` guard) |
 | 6a | Reserve / settle / release on the hot path: all logic (reserve, settle incl. overrun and direct settle, release, sweeper, fail-closed, `max_tokens` injection, 402) + functional tests | ✅ 2026-12-20, branch `feat/billing-s6a-reserve-settle` (local, not pushed; based on `feat/billing-s5-ledger-wallet`, not yet merged into main). Unit 871 + int 124/124 (×2). Deviations in change log (`zero_amount` reason, adapter lookup before reserve, mock seed `default_max_tokens` 50, reservation guard trigger); reviewed (planning chat re-ran tsc, unit 871 + int 124/124, checked settle lock order and the cache-key/max_tokens interaction) |
-| 6b | Proof and measurement: 1,000 × 20 concurrency run, replay (I9), kill-switch scenarios, invariant SQL checks, `bench-reserve.ts`, ADR-006, §6 numbers | ⬜ |
+| 6b | Proof and measurement: 1,000 × 20 concurrency run, replay (I9), kill-switch scenarios, invariant SQL checks, `bench-reserve.ts`, ADR-006, §6 numbers | ✅ 2026-12-21, branch `feat/billing-s6b-proof` (local, not pushed; based on `feat/billing-s6a-reserve-settle`). Unit 888 (59 suites, 3 skipped) + int 136/136 (×2) + `test:concurrency` 45/45 (×2). No money-path bug found. Deviations in change log (expected provider 503s, phased service run, D3 job removal, one unexplained D4 stall on the first run) |
 | 7 | Budgets and limits per tenant and per key | ⬜ |
 | 8 | Postpaid: Stripe meters, invoices, webhook inbox | ⬜ |
 | 9 | Reconciliation + drift report + fix | ⬜ |
@@ -485,14 +485,14 @@ Only claim what a script in the repo reproduces. Record results here as slices l
 
 | Metric | How | Result |
 | --- | --- | --- |
-| Ledger drift under concurrency | slice 6 test: 1,000 concurrent mixed requests × 20 runs; check I1–I7 | **Slice 5, ledger only, not the hot path** (`ledger-wallet.int-spec.ts`): 100-credit wallet, 500 parallel 1-credit reserve-shaped entries through `LedgerService`, 3 runs: each run exactly 100 succeed, 400 `InsufficientCredits`, 0 deadlock/contention errors; final available 0, reserved 100; I1 + I2 checks 0 rows. Wall time per run 150–189 ms (median ≈155 ms; two full `test:int` runs: 178/153/151 and 189/156/150 ms), MacBook (10 cores), local Homebrew PG 16, Prisma pool 21. Mixed run: 200 parallel grants + spends → 0 contention, balances = Σ postings, available ≥ 0 at every sample. Slice 6 number still to come |
-| Overspend events | same runs: count of `available < min_balance` (should be 0, DB-enforced) and overrun write-offs | — |
-| Duplicate safety | replay all events 3× in shuffled order; compare balance snapshot hash | — |
-| Hot-path cost of reservation | `bench-reserve.ts`: p50/p99 added latency, reserves/s on one wallet (MacBook, local PG) | — |
-| Stream failure metering coverage | % of midway failures/disconnects that yield an event (target 100%), exact vs estimated split | — |
+| Ledger drift under concurrency | slice 6 test: 1,000 concurrent mixed requests × 20 runs; check I1–I7 | **Slice 5, ledger only, not the hot path** (`ledger-wallet.int-spec.ts`): 100-credit wallet, 500 parallel 1-credit reserve-shaped entries through `LedgerService`, 3 runs: each run exactly 100 succeed, 400 `InsufficientCredits`, 0 deadlock/contention errors; final available 0, reserved 100; I1 + I2 checks 0 rows. Wall time per run 150–189 ms (median ≈155 ms; two full `test:int` runs: 178/153/151 and 189/156/150 ms), MacBook (10 cores), local Homebrew PG 16, Prisma pool 21. Mixed run: 200 parallel grants + spends → 0 contention, balances = Σ postings, available ≥ 0 at every sample. **Slice 6b, hot path (`npm run test:concurrency`, two full runs A and B):** 20 runs × 1,000 mixed requests (success, fail_before, fail_after, client disconnect, overrun, cache hit, unpriced model; stream and non-stream; slow 0–200 ms; seeded), issued at once with ≤ 100 in flight (macOS somaxconn 128), each on a fresh wallet of 10 credits: 8,681 / 8,659 served, 9,519 / 9,550 `402` (44–53% per run), 965 / 965 `422`, 835 / 826 expected provider `503` (fail_before), **0 unexpected 5xx, 0 invariant violations (I1–I6, trial balance, reservations ↔ ledger), 0 held reservations after the sweep**, available = F − Σ(charge − write-off) exactly in every run. Service level: 20 × 1,000 concurrent `reserve()` on one wallet funded for 400 → exactly 400 / 600 / 0 other errors every run; all 400 settled or released concurrently, invariants hold. Wall time per HTTP run 8.6–17.7 s |
+| Overspend events | same runs: count of `available < min_balance` (should be 0, DB-enforced) and overrun write-offs | **0 overspend samples in 40 runs** (balances sampled from a separate process, p99 gap ≤ 6.3 ms, max 24 ms; 111,061 + 107,023 samples). Write-offs only on `overrun` requests: 1,223 / 1,215 overruns charged above their reservation, 17,682,400 / 16,274,200 µcr written off once headroom ran out (runs A / B). Reproduce: `npm run test:concurrency` |
+| Duplicate safety | replay all events 3× in shuffled order; compare balance snapshot hash | **All duplicate, books unchanged:** run 1's 506 / 486 events (incl. 5 cache warm-ups) replayed 3× in seeded shuffled order, 50 concurrent at a time → 1,518 / 1,458 `duplicate`, 0 inserted, 0 conflicts; `InvariantsService.snapshot()` hash identical before and after; rebuilt payloads hash to the stored `payload_hash`. Reproduce: `npm run test:concurrency` (replay test in `http-mix.conc-spec.ts`) |
+| Hot-path cost of reservation | `bench-reserve.ts`: p50/p99 added latency, reserves/s on one wallet (MacBook, local PG) | **Reserve adds 1.35 ms p50 / 2.13 ms p99 uncontended; one wallet sustains 243–366 reserve + settle pairs/s** (1/10/50/100 workers: 366/334/255/243 pairs/s, reserve p50 1.35/14.6/104/250 ms, p99 2.1/23.6/224/290 ms; settle p50 1.4/14.7/80/144 ms). Redis Lua baseline: 4,678/25,821/28,127/39,693 /s, p50 0.11–1.19 ms. Apple M5, 10 cores, 16 GiB, PG 16.15, Redis 8.10.2, Prisma pool 20, 10 s per level. Reproduce: `npm run bench:reserve` (dev DB). See ADR-006 |
+| Stream failure metering coverage | % of midway failures/disconnects that yield an event (target 100%), exact vs estimated split | **100%**: 675 / 677 midstream failures and 860 / 844 client disconnects across 20 runs each yielded exactly one event with the right outcome (runs A / B); all `estimated` (the mock sends usage only on its final chunk, which a failed or abandoned stream never reaches). Crash case: streams killed by SIGKILL yield **no** event by design; their reservations are expired and released (0 charged). Reproduce: `npm run test:concurrency` |
 | Drift detection | `inject-drift.ts`: detection rate per drift type, false positives on clean data, time for 100k events | — |
 | Stripe sync accuracy | Σ meter quantity vs Σ ledger revenue per period (fake + one real test-mode run) | — |
-| Test count | before/after; unit vs integration vs concurrency | 514 unit before · after slice 1: 556 unit (39 suites) + 30 integration (3 suites) · after slice 2a: 599 unit (39 suites) + 39 integration (4 suites) · after slice 2b: 635 unit (40 suites, 3 skipped) + 39 integration (4 suites) · after slice 3: 700 unit (44 suites, 3 skipped) + 59 integration (5 suites, incl. a 200-concurrent-request run) · after slice 4: 768 unit (49 suites, 3 skipped; incl. a 600-case seeded property test of telescoped rating) + 72 integration (6 suites, incl. 100 concurrent `record()` calls across tier boundaries) · after the slice 4 fix-up: 783 unit (50 suites, 3 skipped) + 76 integration (6 suites) · after slice 5: 849 unit (54 suites, 3 skipped) + 104 integration (7 suites, incl. 3 × 500 parallel ledger entries and a 200-entry mixed run) · after slice 6a: 871 unit (57 suites, 3 skipped; incl. a 600-case seeded property test that the reservation bounds the charge) + 124 integration (8 suites, incl. 100 concurrent requests on a 60-credit wallet and 50 settle-vs-sweeper races) |
+| Test count | before/after; unit vs integration vs concurrency | 514 unit before · after slice 1: 556 unit (39 suites) + 30 integration (3 suites) · after slice 2a: 599 unit (39 suites) + 39 integration (4 suites) · after slice 2b: 635 unit (40 suites, 3 skipped) + 39 integration (4 suites) · after slice 3: 700 unit (44 suites, 3 skipped) + 59 integration (5 suites, incl. a 200-concurrent-request run) · after slice 4: 768 unit (49 suites, 3 skipped; incl. a 600-case seeded property test of telescoped rating) + 72 integration (6 suites, incl. 100 concurrent `record()` calls across tier boundaries) · after the slice 4 fix-up: 783 unit (50 suites, 3 skipped) + 76 integration (6 suites) · after slice 5: 849 unit (54 suites, 3 skipped) + 104 integration (7 suites, incl. 3 × 500 parallel ledger entries and a 200-entry mixed run) · after slice 6a: 871 unit (57 suites, 3 skipped; incl. a 600-case seeded property test that the reservation bounds the charge) + 124 integration (8 suites, incl. 100 concurrent requests on a 60-credit wallet and 50 settle-vs-sweeper races) · after slice 6b: 888 unit (59 suites, 3 skipped) + 136 integration (9 suites; +12 invariant-check tests) + 45 concurrency (`npm run test:concurrency`, 4 suites: 20 HTTP runs + replay, 20 service runs, SIGKILL crash, 3 settle faults; not in `test:int` or CI) |
 
 ---
 
@@ -1060,3 +1060,97 @@ Only claim what a script in the repo reproduces. Record results here as slices l
   bench so the §4.3 comparison is measured, not asserted; a bug found by 6b
   is fixed in its own `fix(billing)` commit and reported.
 
+- 2026-12-21: **slice 6b built** on `feat/billing-s6b-proof` (from
+  `feat/billing-s6a-reserve-settle`, not merged into main). Unit 871 → 888
+  (59 suites, 3 skipped); `test:int` 124 → 136 (9 suites), two full runs
+  green; `npm run test:concurrency` 45/45, two full runs green (plus a
+  pre-run, also 45/45); tsc, `lint:ci`, build green. **No bug found in the
+  money path.** What was built:
+  - `billing/invariants/` (`InvariantsService`, repository SQL, pure row
+    mappers): I1, I2, I3 (available < min and reserved < 0), I4 (event without
+    charge; billable charge without a settle journal, with a non-settle
+    journal or a revenue credit ≠ total; non-billable charge with a journal or
+    settle entry), I5 (held past `expires_at` + grace), I6, trial balance,
+    reservations ↔ ledger (reserve entry kind/event/amount; per status exactly
+    one settle / release / expire entry with matching `customer_reserved`
+    amount and `write_off` = `written_off_ucr`; an expired reservation may
+    have a late direct settle that leaves reserved alone), `snapshot()`.
+    Stable check codes (`I1_unbalanced_entry` … `reservation_ledger_mismatch`).
+    The slice 5 SQL moved out of `ledger/ledger-invariants.ts` (deleted);
+    the int helpers call the service. Each check is provoked in
+    `invariants.int-spec.ts`; I1–I3 are first shown blocked by the DB and then
+    provoked inside a rolled-back transaction with the trigger/CHECK switched
+    off (defence in depth).
+  - `npm run test:concurrency` (`test/jest-concurrency.json`, `*.conc-spec.ts`,
+    runs `npm run build` first for the crash test): `http-mix` (§B headline
+    + §C replay), `service-reserve`, `crash` (§D1), `settle-faults` (§D2–4).
+    `CONCURRENCY_RUNS` (20), `CONCURRENCY_REQUESTS` (1,000),
+    `CONCURRENCY_FUND_CREDITS` (10, calibrated for 40–60% 402s).
+  - `npm run bench:reserve` (`scripts/bench-reserve.ts`): guarded to
+    `llmgateway_billing_dev` + Redis DB 14; ADR-006 has the table.
+  - Crash test (SIGKILL), runs A / B: 50 streams (slow=100, 20 chunks); the
+    child was killed 123 ms in with 25 streaming and 25 not yet started;
+    28 / 30 reservations held, 0 events; after a restart (cwd = empty temp
+    dir, free port, `RESERVATION_TTL_SECONDS=5`) the **restarted process's own
+    cron sweeper** expired and released all of them in 39.6 / 20.0 s; customer
+    charged 0 for them; invariants hold.
+  - Settle faults: D2 one-shot failure → the `billing-settle` job settles it
+    once (2 settle calls, 1 entry). D3 permanent failure → reservation expired
+    and released by `sweepOnce()`, no event, customer charged 0 (3 failed
+    attempts before the sweep). D4 failure, sweep, then retry → direct settle
+    with no `customer_reserved` posting, reserved 0 (retry lands ≈ 4.1 s in).
+  - **Deviations:**
+    - **"No 5xx" is "no unexpected 5xx".** The requested mix includes
+      `fail_before`, which by the slice 2a design returns a real **503
+      `provider_unavailable`** (also non-stream `fail_after`). The run asserts
+      every 5xx is a well-formed 503 on such a request and fails on any other
+      5xx; 835 / 826 such 503s, 0 others.
+    - **Service-level variant is phased:** 1,000 concurrent `reserve()` first,
+      then all held reservations settled/released concurrently. Interleaving
+      settles would refund R − A mid-run, so "exactly the affordable count"
+      would not be exact.
+    - **Sampling:** every ~2.5 ms from a forked process with its own
+      connection (the in-process app saturates the test process's event
+      loop). p99 gap ≤ 6.3 ms; the max gap was 24 ms once in run A (13.1 ms
+      max in run B; 128 ms once in the pre-run), i.e. not strictly ≤ 20 ms
+      every time on a saturated laptop. The gap is reported, not asserted;
+      the floor itself is a DB constraint.
+    - **D1 sweeps via the restarted child's cron** (waits up to 100 s),
+      not `sweepOnce()`. The TTL is set on both children because it is fixed
+      at reserve time. In both runs nothing had completed before the kill (all
+      50 fire at once), so "completed but event lost" did not occur.
+    - **D3 "permanent"** = the job's backoff (10 attempts ≈ 17 min) is cut
+      short by removing the Bull job after the sweep. In production it ends in
+      Bull's failed set: **slice 9 recon case** (failed `billing-settle` jobs,
+      and `requests` vs `usage_events`).
+    - **Bench "reserves/s" counts reserve + release pairs**, released through
+      the real settle transaction (`record()` of a pre-output-failure event),
+      so each iteration appends a usage event, a reservation and two entries
+      to the dev DB. The script exits explicitly: an open handle in the app
+      context (the provider-status probe timer, already noted in slice 3)
+      kept the process alive after printing.
+    - HTTP runs include 5 cache-warming calls per tenant in the money identity
+      (`available = F − Σ_billable(total − written_off)`, reserved 0,
+      `revenue_usage = Σ total`, `write_off = Σ written_off`).
+    - The first ever D4 run (before the step log existed) stalled for ~16 min
+      and failed waiting for the retried event; that is close to the full
+      10-attempt backoff (1,023 s). It did not reproduce in 5 isolated loops
+      or 3 full suite runs. Not explained; the file now has a 120 s per-test
+      timeout and logs D4's steps, so a recurrence shows where it stops.
+    - `test:int` run 1 of 6b had **one intermittent failure in an unchanged
+      6a test** (`reservations.int-spec.ts`, "the response headers are credit
+      strings…": the supertest response had no `X-Usage-Event-Id`, which
+      RequestIdMiddleware sets on every response, so the response likely did
+      not come from the app; suspected macOS ephemeral-port overlap between
+      supertest's `listen(0)` on `::` and a `127.0.0.1` listener elsewhere,
+      unverified). Not reproduced in 4 isolated runs of that file or in the
+      next full runs; left as is (6a code, not billing logic).
+  - **Findings for planning:**
+    - **One hot wallet is ~10× slower than §4.3 assumed:** 243–366 reserve +
+      settle pairs/s (each transaction holds the tenant's account locks across
+      ~8 Prisma round trips, ~1.4 ms). Proposed next steps in ADR-006 (shorten
+      the lock hold, then escrow sharding).
+    - Proposed D-change (D4): add "Measured cost: ADR-006 (≈1.4 ms p50
+      uncontended; one wallet ≈ 250–370 requests/s)".
+    - Proposed: a slice 9 recon check for failed `billing-settle` jobs (D3),
+      and that recon reuses `InvariantsService` check codes.

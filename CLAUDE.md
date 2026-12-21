@@ -696,6 +696,22 @@ reservation row (`FOR UPDATE`; sweeper `SKIP LOCKED`) → budgets (slice 7) →
 a grant. Do not move reservation into a guard, do not settle outside the
 record transaction, and do not change the lock order.
 
+### Synchronous credit reservation in Postgres (ADR-006); invariants are production checks
+
+Date: Billing slice 6b
+Reason: The reserve step deliberately breaks ADR-002 ("never block the hot
+path with DB writes") because "overspend impossible" cannot be async; see
+`docs/decisions/ADR-006-synchronous-credit-reservation.md` for the measured
+cost (`npm run bench:reserve`) and why Postgres beats a Redis Lua counter
+here (durability, same transaction as the ledger, DB-enforced floor). The
+billing invariants (I1–I6, trial balance, reservations ↔ ledger, ledger
+snapshot) live in `src/modules/billing/invariants/` as `InvariantsService`,
+one method per check, returning violating rows under stable check codes
+(slice 9 reconciliation stores them; never rename a code). Proof lives in
+`npm run test:concurrency` (not in `test:int` or CI). Do not move the
+reservation to Redis, and do not copy the invariant SQL into tests: call
+the service.
+
 ## Current Phase
 
 V1 COMPLETE (T01–T56). V2 IN PROGRESS.
