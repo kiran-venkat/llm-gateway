@@ -3,10 +3,7 @@ import { resolve } from 'path';
 import * as request from 'supertest';
 import { Prisma } from '@prisma/client';
 import { reservePostings } from '../../src/modules/billing/ledger/journal-shapes';
-import {
-  findBalanceDrift,
-  findUnbalancedEntries,
-} from '../../src/modules/billing/ledger/ledger-invariants';
+import { findBalanceDrift, findUnbalancedEntries } from './helpers/invariants';
 import {
   IdempotencyConflictError,
   InsufficientCreditsError,
@@ -64,8 +61,8 @@ describe('Ledger and wallet (slice 5)', () => {
 
   /** I1 + I2 for one tenant (or all), via the reusable SQL checks. */
   async function expectInvariants(tenantId?: string): Promise<void> {
-    expect(await findUnbalancedEntries(t.prisma, tenantId)).toEqual([]);
-    expect(await findBalanceDrift(t.prisma, tenantId)).toEqual([]);
+    expect(await findUnbalancedEntries(t, { tenantId })).toEqual([]);
+    expect(await findBalanceDrift(t, { tenantId })).toEqual([]);
   }
 
   async function grant(
@@ -285,7 +282,7 @@ describe('Ledger and wallet (slice 5)', () => {
         t.prisma.$transaction(async (tx) => {
           await tx.$executeRaw`ALTER TABLE ledger_accounts DISABLE TRIGGER ledger_accounts_guard`;
           await tx.$executeRaw`UPDATE ledger_accounts SET balance = balance + 1 WHERE id = ${ids.revenue_usage}::uuid`;
-          drift = await findBalanceDrift(tx, a.tenantId);
+          drift = await findBalanceDrift(t, { db: tx, tenantId: a.tenantId });
           throw rollback;
         }),
       ).rejects.toBe(rollback);

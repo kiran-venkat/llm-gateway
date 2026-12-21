@@ -11,10 +11,7 @@ import { accountIds, balances, rawEntry } from './helpers/ledger';
 import { bufferText, parseSse } from './helpers/sse';
 import { waitFor } from './helpers/wait';
 import { parseCredits } from '../../src/modules/billing/credits.util';
-import {
-  findBalanceDrift,
-  findUnbalancedEntries,
-} from '../../src/modules/billing/ledger/ledger-invariants';
+import { findBalanceDrift, findUnbalancedEntries } from './helpers/invariants';
 import { MockAdapter } from '../../src/modules/providers/adapters/mock/mock.adapter';
 import { ReservationService } from '../../src/modules/billing/reservations/reservation.service';
 import { ReservationSweeper } from '../../src/modules/billing/reservations/reservation-sweeper';
@@ -95,8 +92,8 @@ describe('Reservations: reserve, settle, release, overrun, sweep (slice 6a)', ()
   }
 
   async function expectInvariants(): Promise<void> {
-    expect(await findUnbalancedEntries(t.prisma)).toEqual([]);
-    expect(await findBalanceDrift(t.prisma)).toEqual([]);
+    expect(await findUnbalancedEntries(t)).toEqual([]);
+    expect(await findBalanceDrift(t)).toEqual([]);
   }
 
   async function available(): Promise<bigint> {
@@ -654,7 +651,7 @@ describe('Reservation sweeper (plan 6a, criterion 7)', () => {
     const bal = await balances(t.prisma, tenant.tenantId);
     expect(bal.customer_reserved).toBe(0n);
     expect(bal.customer_available).toBe(parseCredits(CREDITS));
-    expect(await findBalanceDrift(t.prisma)).toEqual([]);
+    expect(await findBalanceDrift(t)).toEqual([]);
   });
 
   it('an event that arrives after expiry settles directly from available; reserved stays 0 (no double release)', async () => {
@@ -683,7 +680,7 @@ describe('Reservation sweeper (plan 6a, criterion 7)', () => {
         where: { idempotencyKey: { startsWith: 'release:' } },
       }),
     ).toBe(0);
-    expect(await findBalanceDrift(t.prisma)).toEqual([]);
+    expect(await findBalanceDrift(t)).toEqual([]);
   });
 
   it('a settle racing the sweep on the same reservation: exactly one resolves it, no deadlock (50×)', async () => {
@@ -718,8 +715,8 @@ describe('Reservation sweeper (plan 6a, criterion 7)', () => {
         (await balances(t.prisma, tenant.tenantId)).customer_reserved,
       ).toBe(0n);
     }
-    expect(await findUnbalancedEntries(t.prisma)).toEqual([]);
-    expect(await findBalanceDrift(t.prisma)).toEqual([]);
+    expect(await findUnbalancedEntries(t)).toEqual([]);
+    expect(await findBalanceDrift(t)).toEqual([]);
     expect(
       (await balances(t.prisma, tenant.tenantId)).customer_available,
     ).toBeGreaterThanOrEqual(0n);
