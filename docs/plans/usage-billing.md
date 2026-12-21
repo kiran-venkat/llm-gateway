@@ -276,7 +276,8 @@ Status legend: ⬜ not started · 🟨 in progress · ✅ done · 🔁 needs fix
 | 4 | Rate cards and rating | ✅ 2026-12-20, branch `feat/billing-s4-rating` (local, not pushed; based on `feat/billing-s3-usage-events`). Unit 768 + int 72/72 (×2). Reviewed (planning chat re-ran tsc, unit 768 + int 72/72, read triggers + rating). Fix-up done 2026-12-20 (a new version must re-list every model of the latest version or name it in `remove_models`; append-only timeline): unit 783 + int 76/76 (×2); fix-up reviewed by planning chat. Deviations in change log (base line derived from the rounded total, same-transaction exception in the immutability trigger) |
 | 5 | Double-entry ledger + prepaid wallet (no hot-path wiring) | ✅ 2026-12-20, branch `feat/billing-s5-ledger-wallet` (local, not pushed; based on `feat/billing-s4-rating` incl. its fix-up). Unit 849 + int 104/104 (×2); reviewed (planning chat re-ran tsc, unit 849 + int 104/104, read the triggers). 500 parallel reserves vs 100 credits: 100 ok / 400 `insufficient_credits` / 0 deadlocks, ×3. Deviations in change log (trigger lock is `FOR NO KEY UPDATE`, extra `ledger_accounts` guard) |
 | 6a | Reserve / settle / release on the hot path: all logic (reserve, settle incl. overrun and direct settle, release, sweeper, fail-closed, `max_tokens` injection, 402) + functional tests | ✅ 2026-12-20, branch `feat/billing-s6a-reserve-settle` (local, not pushed; based on `feat/billing-s5-ledger-wallet`, not yet merged into main). Unit 871 + int 124/124 (×2). Deviations in change log (`zero_amount` reason, adapter lookup before reserve, mock seed `default_max_tokens` 50, reservation guard trigger); reviewed (planning chat re-ran tsc, unit 871 + int 124/124, checked settle lock order and the cache-key/max_tokens interaction) |
-| 6b | Proof and measurement: 1,000 × 20 concurrency run, replay (I9), kill-switch scenarios, invariant SQL checks, `bench-reserve.ts`, ADR-006, §6 numbers | ✅ 2026-12-21, branch `feat/billing-s6b-proof` (local, not pushed; based on `feat/billing-s6a-reserve-settle`). Unit 888 (59 suites, 3 skipped) + int 136/136 (×2) + `test:concurrency` 45/45 (×2). No money-path bug found. Deviations in change log (expected provider 503s, phased service run, D3 job removal, one unexplained D4 stall on the first run) |
+| 6b | Proof and measurement: 1,000 × 20 concurrency run, replay (I9), kill-switch scenarios, invariant SQL checks, `bench-reserve.ts`, ADR-006, §6 numbers | ✅ 2026-12-21, branch `feat/billing-s6b-proof` (local, not pushed; based on `feat/billing-s6a-reserve-settle`). Unit 888 (59 suites, 3 skipped) + int 136/136 (×2) + `test:concurrency` 45/45 (×2). No money-path bug found. Deviations in change log (expected provider 503s, phased service run, D3 job removal, one unexplained D4 stall on the first run); reviewed: planning chat re-ran `test:concurrency` 45/45 (7 min; 8,676 ok / 9,526 402 / 965 422 / 0 unexpected 5xx; replay identical; crash: 29/29 held → expired + released) |
+| 6c | Shorten the wallet lock hold (reserve + settle), measured before/after with `bench:reserve`; root-cause the two 6b flakes | ⬜ |
 | 7 | Budgets and limits per tenant and per key | ⬜ |
 | 8 | Postpaid: Stripe meters, invoices, webhook inbox | ⬜ |
 | 9 | Reconciliation + drift report + fix | ⬜ |
@@ -1154,3 +1155,25 @@ Only claim what a script in the repo reproduces. Record results here as slices l
       uncontended; one wallet ≈ 250–370 requests/s)".
     - Proposed: a slice 9 recon check for failed `billing-settle` jobs (D3),
       and that recon reuses `InvariantsService` check codes.
+- 2026-12-21 (planning review of 6b): **one wallet sustains ~250–370
+  reserve+release loops/s, ~10× below §4.3's guess**, because reserve and
+  settle hold the tenant's account locks across ~8 round trips. Postgres stays
+  (ADR-006), but slice 7 would add budget locks to the same transactions,
+  so **slice 6c comes first**: do every read that doesn't need the lock
+  (ensureTenantLedger, billing defaults, period totals for the bound, rate-card
+  lookup) before locking, and collapse the locked part into as few statements
+  as possible (one SQL function call or a single CTE per transaction). Target:
+  ≥ 3× single-wallet throughput at 10–100 workers, same invariants, same
+  `test:concurrency` results. Also: root-cause the `test:int` run that got a
+  response without `X-Usage-Event-Id` and the D4 16-minute stall (~= the full
+  Bull backoff), or prove they're harness issues; flakes in a money test suite
+  are not left open.
+  - Accepted as proven: zero invariant violations, zero overspend samples,
+    100% metering of midstream failures and disconnects, I9 replay identical,
+    SIGKILL mid-stream → all reservations expired and released, 0 charged.
+  - Known gap, unchanged: "response finished, event lost before insert" (no
+    outbox) → the sweeper releases, so the customer isn't charged (revenue
+    leak); slice 9 recon flags it against `requests`.
+  - Slice 9 must: list failed `billing-settle` jobs as findings and reuse the
+    `InvariantsService` check codes.
+
