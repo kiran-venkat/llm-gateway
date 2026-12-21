@@ -555,7 +555,7 @@ describe('Headline concurrency run: 1,000 mixed requests × runs (slice 6b)', ()
       }
       stats.push(row);
       process.stdout.write(
-        `run ${run}: ok ${row.ok} · 402 ${row.r402} · 422 ${row.r422} · 503 ${row.r503} · disconnects ${row.disconnects} · overruns ${row.overrunServed} (A>R ${row.overrunAboveReserve}) · write-off ${row.writeOffUcr} µcr · ${durationMs} ms · samples ${samplerSummary.samples} (max gap ${samplerSummary.maxGapMs.toFixed(1)} ms) · problems ${problems.length}\n`,
+        `run ${run}: ok ${row.ok} · 402 ${row.r402} · 422 ${row.r422} · 503 ${row.r503} · disconnects ${row.disconnects} · overruns ${row.overrunServed} (A>R ${row.overrunAboveReserve}) · write-off ${row.writeOffUcr} µcr · ${durationMs} ms · samples ${samplerSummary.samples} (p99 gap ${samplerSummary.p99GapMs.toFixed(1)} ms, max ${samplerSummary.maxGapMs.toFixed(1)} ms) · problems ${problems.length}\n`,
       );
       expect(problems.slice(0, 50)).toEqual([]);
     });
@@ -689,6 +689,7 @@ function printTotals(stats: RunStats[]): void {
     s.writeOffUcr,
     s.durationMs,
     s.sampler.samples,
+    s.sampler.p99GapMs.toFixed(1),
     s.sampler.maxGapMs.toFixed(1),
   ]);
   const sum = (f: (s: RunStats) => number) =>
@@ -704,6 +705,7 @@ function printTotals(stats: RunStats[]): void {
     stats.reduce((acc, s) => acc + s.writeOffUcr, 0n),
     sum((s) => s.durationMs),
     sum((s) => s.sampler.samples),
+    Math.max(...stats.map((s) => s.sampler.p99GapMs)).toFixed(1),
     Math.max(...stats.map((s) => s.sampler.maxGapMs)).toFixed(1),
   ]);
   printBlock(
@@ -720,6 +722,7 @@ function printTotals(stats: RunStats[]): void {
         'write-off µcr',
         'ms',
         'samples',
+        'p99 gap ms',
         'max gap ms',
       ],
       rows,
