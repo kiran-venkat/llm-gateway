@@ -7,8 +7,6 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
-
-
 model Tenant {
   id               String   @id @default(uuid()) @db.Uuid
   name             String   @db.VarChar(255)
@@ -25,6 +23,14 @@ model Tenant {
   requests        Request[]
   usageDaily      UsageDaily[]
   cacheEntries    CacheEntry[]
+  usageEvents     UsageEvent[]
+  rateCards       RateCard[]
+  periodTotals    UsagePeriodTotal[]
+  usageCharges    UsageCharge[]
+  reservations    Reservation[]
+  billingAccount  BillingAccount?
+  ledgerAccounts  LedgerAccount[]
+  journalEntries  JournalEntry[]
 
   @@map("tenants")
 }
@@ -40,8 +46,10 @@ model ApiKey {
   expiresAt  DateTime? @db.Timestamptz()
   createdAt  DateTime  @default(now()) @db.Timestamptz()
 
-  tenant   Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  requests Request[]
+  tenant       Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  requests     Request[]
+  usageEvents  UsageEvent[]
+  reservations Reservation[]
 
   @@index([keyHash])
   @@index([tenantId])
@@ -105,6 +113,9 @@ model Request {
   errorMessage     String?
   stream           Boolean  @default(false)
   requestHash      String?  @db.VarChar(64)
+  /// The client's X-Request-Id, stored for lookups and trusted for nothing.
+  /// `id` is the server-generated usageEventId (billing slice 3).
+  clientRequestId  String?  @db.VarChar(128)
   createdAt        DateTime @default(now()) @db.Timestamptz()
 
   tenant Tenant        @relation(fields: [tenantId], references: [id])
@@ -112,6 +123,7 @@ model Request {
   spans  RequestSpan[]
 
   @@index([tenantId, createdAt(sort: Desc)])
+  @@index([tenantId, clientRequestId])
   @@index([createdAt(sort: Desc)])
   @@index([tenantId, provider])
   @@map("requests")
@@ -122,13 +134,13 @@ model Request {
 // email addresses, names, or phone numbers. Callers are responsible for
 // pseudonymization before setting the x-user-id header.
 model RequestSpan {
-  id              String    @id @default(uuid()) @db.Uuid
-  sessionId       String    @db.VarChar(64)
-  tenantId        String    @db.Uuid
-  parentRequestId String?   @db.Uuid
-  requestId       String    @db.Uuid
-  userLabel       String?   @db.VarChar(255)
-  createdAt       DateTime  @default(now()) @db.Timestamptz()
+  id              String   @id @default(uuid()) @db.Uuid
+  sessionId       String   @db.VarChar(64)
+  tenantId        String   @db.Uuid
+  parentRequestId String?  @db.Uuid
+  requestId       String   @db.Uuid
+  userLabel       String?  @db.VarChar(255)
+  createdAt       DateTime @default(now()) @db.Timestamptz()
 
   request Request @relation(fields: [requestId], references: [id], onDelete: Cascade)
 
@@ -160,8 +172,6 @@ model UsageDaily {
   @@unique([tenantId, provider, model, date])
   @@map("usage_daily")
 }
-
-
 
 model ModelPricing {
   id                    String    @id @default(uuid()) @db.Uuid
@@ -195,4 +205,273 @@ model CacheEntry {
 
   @@unique([tenantId, requestHash])
   @@map("cache_entries")
+}
+
+// ─── Billing: metering (slice 3) ─────────────────────────────────────────────
+// Billing tables use snake_case table and column names. Enum-like columns are
+// text + CHECK, and usage_events is append-only (UPDATE/DELETE blocked by a
+// trigger). CHECKs and triggers live in the migration SQL, not here.
+
+/// One immutable fact per metered gateway request. The billing source of truth.
+model UsageEvent {
+  id                    String   @id @db.Uuid
+  tenantId              String   @map("tenant_id") @db.Uuid
+  apiKeyId              String   @map("api_key_id") @db.Uuid
+  clientRequestId       String?  @map("client_request_id") @db.VarChar(128)
+  provider              String   @db.VarChar(50)
+  model                 String   @db.VarChar(100)
+  requestedModel        String   @map("requested_model") @db.VarChar(100)
+  stream                Boolean
+  cacheHit              Boolean  @map("cache_hit")
+  /// success | provider_error_before_output | provider_error_midstream | client_disconnected | cache_hit
+  outcome               String
+  promptTokens          Int      @map("prompt_tokens")
+  completionTokens      Int      @map("completion_tokens")
+  /// provider | estimated | none
+  usageSource           String   @map("usage_source")
+  occurredAt            DateTime @map("occurred_at") @db.Timestamptz()
+  completedAt           DateTime @map("completed_at") @db.Timestamptz()
+  receivedAt            DateTime @default(now()) @map("received_at") @db.Timestamptz()
+  payloadHash           String   @map("payload_hash") @db.Char(64)
+  providerCostUsdMicros BigInt   @default(0) @map("provider_cost_usd_micros")
+  clockSkewClamped      Boolean  @default(false) @map("clock_skew_clamped")
+
+  tenant    Tenant                @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  apiKey    ApiKey                @relation(fields: [apiKeyId], references: [id], onDelete: Restrict)
+  conflicts UsageIngestConflict[]
+  charge    UsageCharge?
+
+  @@index([tenantId, occurredAt])
+  @@index([apiKeyId, occurredAt])
+  @@map("usage_events")
+}
+
+/// A usage event id that arrived again with a different payload. First write
+/// wins; these rows are kept for reconciliation.
+model UsageIngestConflict {
+  id                  String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  usageEventId        String   @map("usage_event_id") @db.Uuid
+  tenantId            String   @map("tenant_id") @db.Uuid
+  existingPayloadHash String   @map("existing_payload_hash") @db.Char(64)
+  incomingPayloadHash String   @map("incoming_payload_hash") @db.Char(64)
+  incomingPayload     Json     @map("incoming_payload")
+  detectedAt          DateTime @default(now()) @map("detected_at") @db.Timestamptz()
+
+  usageEvent UsageEvent @relation(fields: [usageEventId], references: [id], onDelete: Restrict)
+
+  @@unique([usageEventId, incomingPayloadHash])
+  @@index([tenantId, detectedAt])
+  @@map("usage_ingest_conflicts")
+}
+
+// ─── Billing: rating (slice 4) ───────────────────────────────────────────────
+// Hand-written SQL in the migration adds what Prisma cannot express: CHECKs,
+// the partial unique index for the single default card, the immutability
+// trigger on effective versions and the append-only trigger on usage_charges.
+
+/// A price list. tenant_id NULL = the platform default card (at most one).
+model RateCard {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId  String?  @unique @map("tenant_id") @db.Uuid
+  name      String   @db.VarChar(255)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz()
+
+  tenant   Tenant?           @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  versions RateCardVersion[]
+
+  @@map("rate_cards")
+}
+
+/// Effective-dated prices. Immutable once effective_from <= now() (trigger).
+model RateCardVersion {
+  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  rateCardId    String   @map("rate_card_id") @db.Uuid
+  version       Int
+  effectiveFrom DateTime @map("effective_from") @db.Timestamptz()
+  markupBps     Int      @map("markup_bps")
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz()
+
+  rateCard     RateCard       @relation(fields: [rateCardId], references: [id], onDelete: Restrict)
+  items        RateCardItem[]
+  charges      UsageCharge[]
+  reservations Reservation[]
+
+  @@unique([rateCardId, version])
+  @@unique([rateCardId, effectiveFrom])
+  @@map("rate_card_versions")
+}
+
+/// One graduated tier: price in micro-credits per 1k tokens from tier_start_tokens on.
+model RateCardItem {
+  id              String @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  versionId       String @map("version_id") @db.Uuid
+  provider        String @db.VarChar(50)
+  model           String @db.VarChar(100)
+  /// input | output
+  direction       String
+  tierStartTokens BigInt @map("tier_start_tokens")
+  ucrPer1kTokens  BigInt @map("ucr_per_1k_tokens")
+
+  version RateCardVersion @relation(fields: [versionId], references: [id], onDelete: Restrict)
+
+  @@unique([versionId, provider, model, direction, tierStartTokens])
+  @@map("rate_card_items")
+}
+
+/// Billable period-to-date tokens per (tenant, UTC month, provider, model). Drives tiers.
+model UsagePeriodTotal {
+  tenantId     String   @map("tenant_id") @db.Uuid
+  periodStart  DateTime @map("period_start") @db.Timestamptz()
+  provider     String   @db.VarChar(50)
+  model        String   @db.VarChar(100)
+  inputTokens  BigInt   @default(0) @map("input_tokens")
+  outputTokens BigInt   @default(0) @map("output_tokens")
+  updatedAt    DateTime @default(now()) @map("updated_at") @db.Timestamptz()
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+
+  @@id([tenantId, periodStart, provider, model])
+  @@map("usage_period_totals")
+}
+
+/// Exactly one per usage event (I4). Append-only (trigger).
+model UsageCharge {
+  usageEventId      String   @id @map("usage_event_id") @db.Uuid
+  tenantId          String   @map("tenant_id") @db.Uuid
+  rateCardVersionId String?  @map("rate_card_version_id") @db.Uuid
+  periodStart       DateTime @map("period_start") @db.Timestamptz()
+  inputUcr          BigInt   @map("input_ucr")
+  outputUcr         BigInt   @map("output_ucr")
+  markupUcr         BigInt   @map("markup_ucr")
+  totalUcr          BigInt   @map("total_ucr")
+  billable          Boolean
+  /// pre_output_error | cache_hit | unknown_model | zero_tokens (NULL when billable)
+  /// pre_output_error | cache_hit | unknown_model | zero_tokens | partial_waived | zero_amount (NULL when billable)
+  nonBillableReason String?  @map("non_billable_reason")
+  /// The settle journal entry of a billable charge (NULL when non-billable).
+  journalEntryId    String?  @map("journal_entry_id") @db.Uuid
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz()
+
+  usageEvent      UsageEvent       @relation(fields: [usageEventId], references: [id], onDelete: Restrict)
+  tenant          Tenant           @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  rateCardVersion RateCardVersion? @relation(fields: [rateCardVersionId], references: [id], onDelete: Restrict)
+  journalEntry    JournalEntry?    @relation(fields: [journalEntryId, tenantId], references: [id, tenantId], onDelete: Restrict)
+
+  @@index([tenantId, periodStart])
+  @@index([rateCardVersionId])
+  @@index([journalEntryId, tenantId])
+  @@map("usage_charges")
+}
+
+// ─── Billing: ledger and wallet (slice 5) ────────────────────────────────────
+// Hand-written SQL in the migration adds what Prisma cannot express: CHECKs,
+// the posting → balance trigger, the deferred balanced-entry constraint
+// triggers, the append-only triggers and the same-tenant reversal FK.
+// LedgerService (raw SQL) is the only writer of the ledger tables.
+
+/// Billing settings per tenant (D8). Postpaid: customer_available min = -credit_limit.
+model BillingAccount {
+  tenantId                     String   @id @map("tenant_id") @db.Uuid
+  /// prepaid | postpaid
+  mode                         String   @default("prepaid")
+  defaultMaxTokens             Int      @default(4096) @map("default_max_tokens")
+  creditLimitUcr               BigInt   @default(0) @map("credit_limit_ucr")
+  stripeCustomerId             String?  @map("stripe_customer_id") @db.VarChar(255)
+  stripeSubscriptionId         String?  @map("stripe_subscription_id") @db.VarChar(255)
+  chargePartialOnProviderError Boolean  @default(true) @map("charge_partial_on_provider_error")
+  createdAt                    DateTime @default(now()) @map("created_at") @db.Timestamptz()
+  updatedAt                    DateTime @default(now()) @map("updated_at") @db.Timestamptz()
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+
+  @@map("billing_accounts")
+}
+
+/// One per (tenant, code). balance is cached in normal-side orientation and
+/// maintained only by the ledger_postings insert trigger.
+model LedgerAccount {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId   String   @map("tenant_id") @db.Uuid
+  code       String
+  /// debit | credit (fixed by code)
+  normalSide String   @map("normal_side")
+  balance    BigInt   @default(0)
+  minBalance BigInt?  @map("min_balance")
+  version    BigInt   @default(0)
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz()
+
+  tenant   Tenant          @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  postings LedgerPosting[]
+
+  @@unique([tenantId, code])
+  @@map("ledger_accounts")
+}
+
+/// Append-only. Postings sum to 0 and number at least 2 (deferred trigger).
+model JournalEntry {
+  id              String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId        String   @map("tenant_id") @db.Uuid
+  kind            String
+  idempotencyKey  String   @unique @map("idempotency_key") @db.VarChar(255)
+  referenceType   String?  @map("reference_type") @db.VarChar(50)
+  referenceId     String?  @map("reference_id") @db.VarChar(255)
+  effectiveAt     DateTime @default(now()) @map("effective_at") @db.Timestamptz()
+  postedAt        DateTime @default(now()) @map("posted_at") @db.Timestamptz()
+  memo            String?  @db.VarChar(500)
+  reversesEntryId String?  @map("reverses_entry_id") @db.Uuid
+  requestHash     String   @map("request_hash") @db.Char(64)
+
+  tenant       Tenant          @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  postings     LedgerPosting[]
+  charges      UsageCharge[]
+  reservations Reservation[]
+
+  @@unique([id, tenantId])
+  @@index([tenantId, postedAt(sort: Desc), id(sort: Desc)])
+  @@map("journal_entries")
+}
+
+/// Signed amount in µcr: + debit, − credit. Append-only.
+model LedgerPosting {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  entryId   String   @map("entry_id") @db.Uuid
+  accountId String   @map("account_id") @db.Uuid
+  amount    BigInt
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz()
+
+  entry   JournalEntry  @relation(fields: [entryId], references: [id], onDelete: Restrict)
+  account LedgerAccount @relation(fields: [accountId], references: [id], onDelete: Restrict)
+
+  @@index([entryId])
+  @@index([accountId, createdAt, id])
+  @@map("ledger_postings")
+}
+
+model Reservation {
+  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId          String    @map("tenant_id") @db.Uuid
+  apiKeyId          String    @map("api_key_id") @db.Uuid
+  usageEventId      String    @unique @map("usage_event_id") @db.Uuid
+  amountUcr         BigInt    @map("amount_ucr")
+  rateCardVersionId String    @map("rate_card_version_id") @db.Uuid
+  promptTokenBound  Int       @map("prompt_token_bound")
+  maxOutputTokens   Int       @map("max_output_tokens")
+  /// held | settled | released | expired
+  status            String    @default("held")
+  expiresAt         DateTime  @map("expires_at") @db.Timestamptz()
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz()
+  resolvedAt        DateTime? @map("resolved_at") @db.Timestamptz()
+  writtenOffUcr     BigInt    @default(0) @map("written_off_ucr")
+  reserveEntryId    String    @map("reserve_entry_id") @db.Uuid
+
+  tenant          Tenant          @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  apiKey          ApiKey          @relation(fields: [apiKeyId], references: [id], onDelete: Restrict)
+  rateCardVersion RateCardVersion @relation(fields: [rateCardVersionId], references: [id], onDelete: Restrict)
+  reserveEntry    JournalEntry    @relation(fields: [reserveEntryId, tenantId], references: [id, tenantId], onDelete: Restrict)
+
+  @@index([tenantId])
+  @@index([apiKeyId])
+  @@index([rateCardVersionId])
+  @@index([reserveEntryId])
+  @@map("reservations")
 }

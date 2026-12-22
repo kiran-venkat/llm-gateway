@@ -185,6 +185,16 @@ describe('GatewayService cache enqueue', () => {
       usageQueue as never,
       cacheQueue as never,
       costCalculator,
+      { recordAfterResponse: jest.fn() } as never,
+      {
+        reserve: jest.fn().mockResolvedValue({
+          reservationId: 'res-1',
+          amountUcr: 1_000_000n,
+          availableUcr: 9_000_000n,
+          maxOutputTokens: 50,
+          promptTokenBound: 10,
+        }),
+      } as never,
     );
 
     return { svc, cacheQueue, usageQueue };
@@ -196,7 +206,8 @@ describe('GatewayService cache enqueue', () => {
     await svc.complete(
       makeDto(),
       TENANT,
-      'req-1',
+      {} as never,
+      { requestId: 'req-1', usageEventId: 'evt-1' },
       undefined,
       undefined,
       DECISION,
@@ -223,7 +234,8 @@ describe('GatewayService cache enqueue', () => {
     await svc.complete(
       makeDto(),
       TENANT,
-      'req-1',
+      {} as never,
+      { requestId: 'req-1', usageEventId: 'evt-1' },
       undefined,
       undefined,
       DECISION,

@@ -27,7 +27,7 @@ import { AuthContext } from '../../common/interfaces/auth-context.interface';
 import { RateLimitResult } from '../../common/interfaces/rate-limit-result.interface';
 import { GatewayError } from '../../common/dto/gateway-error.dto';
 import { ProviderNotFoundError } from '../providers/registry/adapter.registry';
-import { GatewayService } from './gateway.service';
+import { GatewayService, RequestIds } from './gateway.service';
 import { ChatCompletionRequestDto } from './dto/chat-completion-request.dto';
 import { ChatCompletionResponseDto } from './dto/chat-completion-response.dto';
 import { CacheInterceptor } from '../cache/cache.interceptor';
@@ -42,6 +42,11 @@ function isGatewayError(err: unknown): err is GatewayError {
 }
 
 function handleError(err: unknown, logger: Logger): never {
+  // Typed billing rejections (402 insufficient_credits, 422 model_not_priced)
+  // carry their own structured body and status.
+  if (err instanceof HttpException) {
+    throw err;
+  }
   if (err instanceof ProviderNotFoundError) {
     throw new HttpException(err.message, HttpStatus.NOT_FOUND);
   }
@@ -90,8 +95,10 @@ export class GatewayController {
    * POST /v1/chat/completions
    *
    * Uses @Res() without passthrough so we control the response for both paths.
-   * RequestIdMiddleware has already stamped req.requestId and X-Request-Id
-   * on the response before this handler runs.
+   * RequestIdMiddleware has already stamped req.requestId / X-Request-Id and
+   * the server-generated req.usageEventId / X-Usage-Event-Id before this
+   * handler runs. GatewayService meters the call with usageEventId; the
+   * usage event is written only after the response has finished.
    * RateLimitGuard has already attached req.rateLimit (if a provider config
    * exists) which we echo as X-RateLimit-* headers on every successful response.
    */
@@ -110,7 +117,16 @@ export class GatewayController {
     description: 'Successful completion or SSE stream',
   })
   @ApiResponse({ status: 401, description: 'Invalid or missing API key' })
-  @ApiResponse({ status: 402, description: 'Monthly budget limit exceeded' })
+  @ApiResponse({
+    status: 402,
+    description:
+      'insufficient_credits: the wallet cannot cover the reservation. Not metered; no provider call',
+  })
+  @ApiResponse({
+    status: 422,
+    description:
+      'model_not_priced: no price for the resolved model. Not metered; no provider call',
+  })
   @ApiResponse({ status: 429, description: 'Rate limit exceeded (RPM or TPM)' })
   @Post()
   async chatCompletion(
@@ -124,7 +140,11 @@ export class GatewayController {
     @Headers('x-user-id') xUserLabel?: string,
     @Res() res?: Response,
   ): Promise<void> {
-    const requestId = req.requestId;
+    const ids: RequestIds = {
+      requestId: req.requestId,
+      usageEventId: req.usageEventId,
+      clientRequestId: req.clientRequestId,
+    };
 
     // ── Streaming path ───────────────────────────────────────────────────────
     if (dto.stream) {
@@ -136,7 +156,7 @@ export class GatewayController {
           dto,
           ctx,
           res!,
-          requestId,
+          ids,
           xProvider,
           xTag,
           req.routingDecision,
@@ -145,6 +165,14 @@ export class GatewayController {
           xUserLabel,
         );
       } catch (err: unknown) {
+        // StreamService defers flushHeaders() until the first chunk, so a
+        // provider failure before any output arrives here with nothing sent
+        // and becomes a real HTTP error. Once headers are out, the status
+        // cannot change; StreamService handles those errors in-band.
+        if (res!.headersSent) {
+          this.logger.error('Stream error after headers were sent', err);
+          return;
+        }
         handleError(err, this.logger);
       }
       return;
@@ -156,7 +184,8 @@ export class GatewayController {
       result = await this.gatewayService.complete(
         dto,
         ctx,
-        requestId,
+        res!,
+        ids,
         xProvider,
         xTag,
         req.routingDecision,
@@ -196,6 +225,8 @@ export class GatewayController {
       res!.setHeader('X-Gateway-Rule-Id', decision.ruleId);
     }
     applyRateLimitHeaders(res!, req.rateLimit);
+    res!.setHeader('X-Credits-Reserved', result!.credits.reserved);
+    res!.setHeader('X-Credits-Available', result!.credits.available);
     res!.json(payload);
   }
 }

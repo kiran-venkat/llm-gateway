@@ -1,4 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { randomUUID } from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
 import { UsageJobData } from './jobs/usage.job';
@@ -10,35 +11,63 @@ export class UsageRepository {
   constructor(private readonly prisma: PrismaService) {}
 
   /**
-   * Insert a row into the requests table.
+   * Record one gateway request for analytics, idempotently.
    *
-   * Uses the pre-generated requestId as the PK so that the X-Request-Id
-   * response header and the DB record share the same identifier — logs,
-   * dashboards, and client traces can all correlate by a single ID.
+   * In ONE transaction:
+   *   1. INSERT the requests row with ON CONFLICT (id) DO NOTHING.
+   *   2. Only if a row was inserted: create the request span and upsert the
+   *      usage_daily counters.
+   * A replayed or retried job therefore changes nothing in requests,
+   * request_spans or usage_daily. Returns true if the row was new.
+   *
+   * The PK is the server-generated usageEventId (the X-Usage-Event-Id
+   * response header and the usage_events id), never the client's
+   * X-Request-Id, which is only stored in clientRequestId. A reused or
+   * malformed client id therefore can neither drop nor break metering.
    */
-  async createRequest(data: UsageJobData): Promise<void> {
-    await this.prisma.request.create({
-      data: {
-        id: data.requestId,
-        tenantId: data.tenantId,
-        apiKeyId: data.apiKeyId,
-        provider: data.provider,
-        model: data.model,
-        requestedModel: data.requestedModel,
-        status: data.status,
-        cacheHit: data.cacheHit,
-        cacheType: data.cacheType ?? null,
-        promptTokens: data.promptTokens,
-        completionTokens: data.completionTokens,
-        totalTokens: data.promptTokens + data.completionTokens,
-        costUsd: data.costUsd,
-        latencyMs: data.latencyMs,
-        ttfbMs: data.ttfbMs ?? null,
-        stream: data.stream,
-        errorCode: data.errorCode ?? null,
-        createdAt: new Date(data.createdAt),
-      },
+  async recordRequest(data: UsageJobData): Promise<boolean> {
+    return this.prisma.$transaction(async (tx) => {
+      const inserted = await this.insertRequestIfAbsent(data, tx);
+      if (!inserted) return false;
+      await this.createRequestSpan(
+        {
+          sessionId: data.sessionId,
+          tenantId: data.tenantId,
+          requestId: data.usageEventId,
+          userLabel: data.userLabel,
+        },
+        tx,
+      );
+      await this.upsertDailyUsage(data, tx);
+      return true;
     });
+  }
+
+  /** INSERT … ON CONFLICT (id) DO NOTHING. True if a row was inserted. */
+  async insertRequestIfAbsent(
+    data: UsageJobData,
+    client: Prisma.TransactionClient = this.prisma,
+  ): Promise<boolean> {
+    const count = await client.$executeRaw(Prisma.sql`
+      INSERT INTO requests (
+        "id", "tenantId", "apiKeyId", "provider", "model", "requestedModel",
+        "status", "cacheHit", "cacheType",
+        "promptTokens", "completionTokens", "totalTokens", "costUsd",
+        "latencyMs", "ttfbMs", "stream", "errorCode", "createdAt",
+        "clientRequestId"
+      ) VALUES (
+        ${data.usageEventId}::uuid, ${data.tenantId}::uuid, ${data.apiKeyId}::uuid,
+        ${data.provider}, ${data.model}, ${data.requestedModel},
+        ${data.status}, ${data.cacheHit}, ${data.cacheType ?? null},
+        ${data.promptTokens}, ${data.completionTokens},
+        ${data.promptTokens + data.completionTokens}, ${data.costUsd},
+        ${data.latencyMs}, ${data.ttfbMs ?? null}, ${data.stream},
+        ${data.errorCode ?? null}, ${new Date(data.createdAt)},
+        ${data.clientRequestId ?? null}
+      )
+      ON CONFLICT ("id") DO NOTHING
+    `);
+    return count === 1;
   }
 
   /**
@@ -55,16 +84,19 @@ export class UsageRepository {
    */
   /**
    * Creates a RequestSpan row for session tracing.
-   * Must be called after createRequest() so the FK constraint on requestId is satisfied.
+   * Must be called after the requests row exists so the FK constraint on requestId is satisfied.
    */
-  async createRequestSpan(data: {
-    sessionId: string;
-    tenantId: string;
-    requestId: string;
-    userLabel?: string;
-    parentRequestId?: string;
-  }): Promise<void> {
-    await this.prisma.requestSpan.create({
+  async createRequestSpan(
+    data: {
+      sessionId: string;
+      tenantId: string;
+      requestId: string;
+      userLabel?: string;
+      parentRequestId?: string;
+    },
+    client: Prisma.TransactionClient = this.prisma,
+  ): Promise<void> {
+    await client.requestSpan.create({
       data: {
         sessionId: data.sessionId,
         tenantId: data.tenantId,
@@ -113,15 +145,20 @@ export class UsageRepository {
     });
   }
 
-  async upsertDailyUsage(data: UsageJobData): Promise<void> {
+  async upsertDailyUsage(
+    data: UsageJobData,
+    client: Prisma.TransactionClient = this.prisma,
+  ): Promise<void> {
     const date = new Date(data.createdAt).toISOString().split('T')[0]; // YYYY-MM-DD
     const rowId = randomUUID();
     const totalTokens = data.promptTokens + data.completionTokens;
     const isSuccess = data.status === 'success' ? 1 : 0;
     const isCached = data.cacheHit ? 1 : 0;
-    const isError = data.status === 'error' ? 1 : 0;
+    // client_disconnected counts only towards totalRequests.
+    const isError =
+      data.status === 'error' || data.status === 'error_midstream' ? 1 : 0;
 
-    await this.prisma.$executeRaw`
+    await client.$executeRaw`
       INSERT INTO usage_daily (
         "id", "tenantId", "provider", "model", "date",
         "totalRequests", "successfulRequests", "cachedRequests", "errorRequests",

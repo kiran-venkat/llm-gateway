@@ -74,4 +74,45 @@ describe('RequestIdMiddleware', () => {
 
     expect(req1.requestId).not.toBe(req2.requestId);
   });
+
+  // ── Billing slice 3: server-generated usage event id ──────────────────────
+  const UUID =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+  it('always generates a server usageEventId and sets X-Usage-Event-Id', () => {
+    const req = makeReq('not-a-uuid');
+    const res = makeRes();
+    middleware.use(req as Request, res as unknown as Response, next);
+
+    expect(req.usageEventId).toMatch(UUID);
+    expect(req.usageEventId).not.toBe('not-a-uuid');
+    expect(res.setHeader).toHaveBeenCalledWith(
+      'X-Usage-Event-Id',
+      req.usageEventId,
+    );
+  });
+
+  it('a reused client X-Request-Id still gets a fresh usageEventId each time', () => {
+    const a = makeReq('same-id');
+    const b = makeReq('same-id');
+    middleware.use(a as Request, makeRes() as unknown as Response, next);
+    middleware.use(b as Request, makeRes() as unknown as Response, next);
+
+    expect(a.requestId).toBe(b.requestId);
+    expect(a.usageEventId).not.toBe(b.usageEventId);
+  });
+
+  it('clientRequestId is the inbound header (cut to 128 chars), undefined when absent', () => {
+    const none = makeReq();
+    middleware.use(none as Request, makeRes() as unknown as Response, next);
+    expect(none.clientRequestId).toBeUndefined();
+
+    const long = 'x'.repeat(300);
+    const req = makeReq(long);
+    const res = makeRes();
+    middleware.use(req as Request, res as unknown as Response, next);
+    expect(req.clientRequestId).toBe('x'.repeat(128));
+    // The echoed X-Request-Id is unchanged.
+    expect(res.setHeader).toHaveBeenCalledWith('X-Request-Id', long);
+  });
 });

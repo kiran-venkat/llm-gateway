@@ -18,10 +18,15 @@ export interface IProviderAdapter {
    * Streaming completion.
    * Returns an AsyncIterable of StreamChunk. The final chunk has done=true.
    * Cannot be cached — caller must consume the stream.
+   *
+   * `signal` is aborted when the client disconnects. Adapters that honour it
+   * stop generating (and stop yielding) as soon as it fires. Optional so
+   * adapters that do not forward it yet still satisfy the interface.
    */
   completeStream(
     request: GatewayRequest,
     apiKey: string,
+    signal?: AbortSignal,
   ): AsyncIterable<StreamChunk>;
 
   /**

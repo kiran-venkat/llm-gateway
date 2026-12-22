@@ -5,7 +5,10 @@ import {
   Message,
 } from '../../../../common/dto/gateway-request.dto';
 import { GatewayResponse } from '../../../../common/dto/gateway-response.dto';
-import { StreamChunk } from '../../../../common/dto/stream-chunk.dto';
+import {
+  StreamChunk,
+  StreamChunkUsageUpdate,
+} from '../../../../common/dto/stream-chunk.dto';
 import { GatewayError } from '../../../../common/dto/gateway-error.dto';
 
 type GeminiRole = 'user' | 'model';
@@ -47,36 +50,71 @@ export class GeminiAdapter implements IProviderAdapter {
     }
   }
 
+  /**
+   * Usage: the last `usageMetadata` seen (cumulative `promptTokenCount`,
+   * `candidatesTokenCount`) goes on the done chunk. `signal` is passed as the
+   * request options, which aborts the HTTP request (Google may still bill
+   * work already done server-side). Any SDK error, before or after the first
+   * chunk, is rethrown as a GatewayError, except after an abort, where the
+   * stream just ends (the client already left).
+   */
   async *completeStream(
     request: GatewayRequest,
     apiKey: string,
+    signal?: AbortSignal,
   ): AsyncIterable<StreamChunk> {
-    const genai = new GoogleGenerativeAI(apiKey);
-    const model = genai.getGenerativeModel({ model: request.model });
-    const geminiMessages = this.translateMessages(request.messages);
+    try {
+      const genai = new GoogleGenerativeAI(apiKey);
+      const model = genai.getGenerativeModel({ model: request.model });
+      const geminiMessages = this.translateMessages(request.messages);
 
-    const streamResp = await model.generateContentStream({
-      contents: geminiMessages,
-    });
+      const streamResp = await model.generateContentStream(
+        { contents: geminiMessages },
+        { signal },
+      );
+      // The SDK also aggregates the stream into `response`, which rejects
+      // when the stream fails or is aborted. Nothing awaits it here, so
+      // swallow that rejection; the error surfaces through `stream`.
+      Promise.resolve(streamResp.response).catch(() => undefined);
 
-    let chunkIndex = 0;
+      let chunkIndex = 0;
+      const usage: StreamChunkUsageUpdate = {};
 
-    for await (const chunk of streamResp.stream) {
-      const content = chunk.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
-      if (!content) continue;
+      for await (const chunk of streamResp.stream) {
+        const meta = chunk.usageMetadata;
+        if (meta) {
+          if (typeof meta.promptTokenCount === 'number') {
+            usage.promptTokens = meta.promptTokenCount;
+          }
+          if (typeof meta.candidatesTokenCount === 'number') {
+            usage.completionTokens = meta.candidatesTokenCount;
+          }
+        }
+        const content = chunk.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
+        if (!content) continue;
 
+        yield {
+          content,
+          index: chunkIndex++,
+          done: false,
+        };
+      }
+
+      if (signal?.aborted) return;
+
+      const hasUsage =
+        usage.promptTokens !== undefined ||
+        usage.completionTokens !== undefined;
       yield {
-        content,
-        index: chunkIndex++,
-        done: false,
+        content: '',
+        index: chunkIndex,
+        done: true,
+        ...(hasUsage && { usage }),
       };
+    } catch (err: unknown) {
+      if (signal?.aborted) return;
+      throw this.mapError(err);
     }
-
-    yield {
-      content: '',
-      index: chunkIndex,
-      done: true,
-    };
   }
 
   estimateTokens(messages: Message[]): number {

@@ -2,13 +2,17 @@ import { HttpException, HttpStatus, Injectable } from '@nestjs/common';
 import { Tenant } from '@prisma/client';
 import { CreateTenantDto } from './dto/create-tenant.dto';
 import { UpdateTenantDto } from './dto/update-tenant.dto';
+import { LedgerService } from '../billing/ledger/ledger.service';
 import { TenantsRepository } from './tenants.repository';
 
 const SLUG_PATTERN = /^[a-z0-9-]+$/;
 
 @Injectable()
 export class TenantsService {
-  constructor(private readonly repo: TenantsRepository) {}
+  constructor(
+    private readonly repo: TenantsRepository,
+    private readonly ledger: LedgerService,
+  ) {}
 
   async create(dto: CreateTenantDto): Promise<Tenant> {
     if (!SLUG_PATTERN.test(dto.slug)) {
@@ -18,14 +22,19 @@ export class TenantsService {
       );
     }
 
-    return this.repo.create({
-      name: dto.name,
-      slug: dto.slug,
-      plan: dto.plan ?? 'free',
-      ...(dto.monthly_budget_usd !== undefined && {
-        monthlyBudgetUsd: dto.monthly_budget_usd,
-      }),
-    });
+    // The billing account and ledger accounts are created in the same
+    // transaction as the tenant (billing slice 5).
+    return this.repo.create(
+      {
+        name: dto.name,
+        slug: dto.slug,
+        plan: dto.plan ?? 'free',
+        ...(dto.monthly_budget_usd !== undefined && {
+          monthlyBudgetUsd: dto.monthly_budget_usd,
+        }),
+      },
+      (tx, tenant) => this.ledger.ensureTenantLedger(tenant.id, tx),
+    );
   }
 
   async findById(id: string): Promise<Tenant> {

@@ -253,6 +253,155 @@ describe('GeminiAdapter (unit)', () => {
     });
   });
 
+  describe('completeStream() — usage, signal, errors', () => {
+    const request: GatewayRequest = {
+      model: 'gemini-2.0-flash-001',
+      messages: [{ role: 'user', content: 'Hi' }],
+      tenantId: 'tenant-1',
+    };
+
+    const textChunk = (text: string, usage?: Record<string, number>) => ({
+      candidates: [{ content: { parts: [{ text }] } }],
+      ...(usage && { usageMetadata: usage }),
+    });
+
+    async function collect(
+      signal?: AbortSignal,
+    ): Promise<
+      import('../../../../common/dto/stream-chunk.dto').StreamChunk[]
+    > {
+      const out = [];
+      for await (const c of adapter.completeStream(request, FAKE_KEY, signal)) {
+        out.push(c);
+      }
+      return out;
+    }
+
+    it('puts the last usageMetadata on the done chunk', async () => {
+      async function* fakeStream() {
+        yield textChunk('hello', { promptTokenCount: 8, totalTokenCount: 8 });
+        yield textChunk(' world', {
+          promptTokenCount: 8,
+          candidatesTokenCount: 2,
+          totalTokenCount: 10,
+        });
+        yield textChunk('', {
+          promptTokenCount: 8,
+          candidatesTokenCount: 3,
+          totalTokenCount: 11,
+        });
+      }
+      mockGenerateContentStream.mockResolvedValue({ stream: fakeStream() });
+
+      const chunks = await collect();
+
+      expect(chunks.map((c) => c.content)).toEqual(['hello', ' world', '']);
+      expect(chunks[0].usage).toBeUndefined();
+      expect(chunks[2]).toEqual({
+        content: '',
+        index: 2,
+        done: true,
+        usage: { promptTokens: 8, completionTokens: 3 },
+      });
+    });
+
+    it('done chunk has no usage when no usageMetadata arrived', async () => {
+      async function* fakeStream() {
+        yield textChunk('x');
+      }
+      mockGenerateContentStream.mockResolvedValue({ stream: fakeStream() });
+
+      const chunks = await collect();
+
+      expect(chunks[1]).toEqual({ content: '', index: 1, done: true });
+    });
+
+    it('passes { signal } as the request options of generateContentStream()', async () => {
+      async function* fakeStream() {
+        yield textChunk('x');
+      }
+      mockGenerateContentStream.mockResolvedValue({ stream: fakeStream() });
+      const controller = new AbortController();
+
+      await collect(controller.signal);
+
+      expect(mockGenerateContentStream).toHaveBeenCalledTimes(1);
+      const [params, options] = mockGenerateContentStream.mock.calls[0] as [
+        { contents: unknown[] },
+        { signal?: AbortSignal },
+      ];
+      expect(params.contents).toHaveLength(1);
+      expect(options.signal).toBe(controller.signal);
+    });
+
+    it('maps a 429 thrown before the first chunk to a GatewayError', async () => {
+      mockGenerateContentStream.mockRejectedValue(
+        new Error('[GoogleGenerativeAI Error]: [429 Too Many Requests] quota'),
+      );
+
+      await expect(collect()).rejects.toMatchObject({
+        code: 'rate_limit',
+        statusCode: 429,
+        retryable: true,
+        provider: 'gemini',
+      });
+    });
+
+    it('maps an error thrown mid-stream to a GatewayError after the delivered chunks', async () => {
+      async function* fakeStream() {
+        yield textChunk('partial');
+        throw new Error(
+          '[GoogleGenerativeAI Error]: [503 Service Unavailable]',
+        );
+      }
+      mockGenerateContentStream.mockResolvedValue({ stream: fakeStream() });
+      const seen: string[] = [];
+
+      await expect(
+        (async () => {
+          for await (const c of adapter.completeStream(request, FAKE_KEY)) {
+            seen.push(c.content);
+          }
+        })(),
+      ).rejects.toMatchObject({
+        code: 'provider_unavailable',
+        statusCode: 503,
+      });
+      expect(seen).toEqual(['partial']);
+    });
+
+    it('swallows the rejection of the aggregated response promise', async () => {
+      async function* fakeStream() {
+        yield textChunk('partial');
+        throw new Error('[503 Service Unavailable]');
+      }
+      const response = Promise.reject(new Error('[503 Service Unavailable]'));
+      const catchSpy = jest.spyOn(response, 'catch');
+      mockGenerateContentStream.mockResolvedValue({
+        stream: fakeStream(),
+        response,
+      });
+
+      await expect(collect()).rejects.toMatchObject({ statusCode: 503 });
+      expect(catchSpy).toHaveBeenCalled();
+    });
+
+    it('ends quietly (no throw, no done chunk) when the signal was aborted', async () => {
+      const controller = new AbortController();
+      async function* fakeStream() {
+        yield textChunk('partial');
+        controller.abort();
+        throw new Error('This operation was aborted');
+      }
+      mockGenerateContentStream.mockResolvedValue({ stream: fakeStream() });
+
+      const chunks = await collect(controller.signal);
+
+      expect(chunks.map((c) => c.content)).toEqual(['partial']);
+      expect(chunks.some((c) => c.done)).toBe(false);
+    });
+  });
+
   // ── mapError() ────────────────────────────────────────────────────────────
 
   describe('mapError()', () => {

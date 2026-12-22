@@ -21,6 +21,13 @@ declare global {
       tenant?: AuthContext;
       /** Set by RequestIdMiddleware before any guard or handler runs. */
       requestId: string;
+      /**
+       * Set by RequestIdMiddleware: server-generated UUID, the id of this
+       * request's `requests` and `usage_events` rows. Never client-supplied.
+       */
+      usageEventId: string;
+      /** The client's X-Request-Id (max 128 chars), if it sent one. Untrusted. */
+      clientRequestId?: string;
       /** Set by RateLimitGuard after RPM check passes; used for response headers in T27. */
       rateLimit?: RateLimitResult;
       /** Set by CacheInterceptor after routing resolution; reused by GatewayService. */

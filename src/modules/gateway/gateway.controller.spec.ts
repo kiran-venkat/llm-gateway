@@ -64,6 +64,8 @@ function makeMockRes(): jest.Mocked<
 function makeReq(rateLimit?: RateLimitResult) {
   return {
     requestId: 'req-test-001',
+    usageEventId: 'evt-test-001',
+    clientRequestId: 'req-test-001',
     rateLimit,
     tenant: makeCtx(),
   } as unknown as import('express').Request;
@@ -94,7 +96,8 @@ const mockDecision = {
 const COMPLETE_RESULT = {
   response: mockProviderResponse,
   decision: mockDecision,
-  requestId: 'req-test-001',
+  credits: { reserved: '1.000000', available: '9.000000' },
+  usageEventId: 'evt-test-001',
   durationMs: 123,
   costUsd: 0.00005,
 };
@@ -316,5 +319,48 @@ describe('GatewayController — rate limit headers', () => {
     expect(rpmHeaderIdx).toBeGreaterThanOrEqual(0);
     expect(res.setHeader).toHaveBeenCalledWith('X-RateLimit-Limit-Rpm', 60);
     expect(res.setHeader).toHaveBeenCalledWith('X-RateLimit-Remaining-Rpm', 30);
+  });
+
+  // -------------------------------------------------------------------------
+  // 6. Streaming path: provider failure before any output (deferred headers)
+  // -------------------------------------------------------------------------
+
+  const UNAVAILABLE = {
+    code: 'provider_unavailable',
+    message: 'down',
+    provider: 'mock',
+    retryable: false,
+    statusCode: 503,
+  };
+
+  function streamCall(res: ReturnType<typeof makeMockRes>) {
+    return controller.chatCompletion(
+      makeDto({ stream: true }),
+      makeCtx(),
+      makeReq(),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      res as unknown as Response,
+    );
+  }
+
+  it('maps a stream error before headers are sent to a real HTTP error', async () => {
+    service.completeStream.mockRejectedValue(UNAVAILABLE);
+    const res = makeMockRes();
+
+    await expect(streamCall(res)).rejects.toMatchObject({
+      status: 503,
+      response: { code: 'provider_unavailable', retryable: false },
+    });
+  });
+
+  it('does not throw for a stream error once headers are sent', async () => {
+    service.completeStream.mockRejectedValue(UNAVAILABLE);
+    const res = makeMockRes();
+    Object.assign(res, { headersSent: true });
+
+    await expect(streamCall(res)).resolves.toBeUndefined();
   });
 });

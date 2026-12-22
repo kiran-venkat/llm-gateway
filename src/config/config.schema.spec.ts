@@ -191,4 +191,80 @@ describe('configValidationSchema', () => {
       expect(error).toBeDefined();
     });
   });
+
+  // -------------------------------------------------------------------------
+  // USD_PER_CREDIT (billing, D2)
+  // -------------------------------------------------------------------------
+
+  describe('USD_PER_CREDIT', () => {
+    it('defaults to the string 0.001', () => {
+      const { value, error } = validate();
+      expect(error).toBeUndefined();
+      expect(value['USD_PER_CREDIT']).toBe('0.001');
+    });
+
+    it.each(['0.01', '1', '0.0001'])('accepts %s', (v) => {
+      const { value, error } = validate({ USD_PER_CREDIT: v });
+      expect(error).toBeUndefined();
+      expect(value['USD_PER_CREDIT']).toBe(v);
+    });
+
+    it.each(['1e-3', '-0.001', 'abc', '.5'])('rejects %s', (v) => {
+      const { error } = validate({ USD_PER_CREDIT: v });
+      expect(error?.message).toMatch(/USD_PER_CREDIT must be a plain decimal/);
+    });
+
+    it.each(['0', '0.000'])('rejects zero (%s)', (v) => {
+      const { error } = validate({ USD_PER_CREDIT: v });
+      expect(error?.message).toMatch(/USD_PER_CREDIT must be greater than 0/);
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // MOCK_PROVIDER_ENABLED
+  // -------------------------------------------------------------------------
+
+  describe('MOCK_PROVIDER_ENABLED', () => {
+    it('defaults to false when omitted', () => {
+      const { value, error } = validate();
+      expect(error).toBeUndefined();
+      expect(value['MOCK_PROVIDER_ENABLED']).toBe(false);
+    });
+
+    it.each(['development', 'test'])(
+      'accepts "true" when NODE_ENV=%s and converts it to a boolean',
+      (nodeEnv) => {
+        const { value, error } = validate({
+          NODE_ENV: nodeEnv,
+          MOCK_PROVIDER_ENABLED: 'true',
+        });
+        expect(error).toBeUndefined();
+        expect(value['MOCK_PROVIDER_ENABLED']).toBe(true);
+      },
+    );
+
+    it('fails when true while NODE_ENV=production', () => {
+      const { error } = validate({
+        NODE_ENV: 'production',
+        MOCK_PROVIDER_ENABLED: 'true',
+      });
+      expect(error).toBeDefined();
+      expect(error?.message).toMatch(
+        /MOCK_PROVIDER_ENABLED must not be true when NODE_ENV=production/,
+      );
+    });
+
+    it('accepts false while NODE_ENV=production', () => {
+      const { error } = validate({
+        NODE_ENV: 'production',
+        MOCK_PROVIDER_ENABLED: 'false',
+      });
+      expect(error).toBeUndefined();
+    });
+
+    it('rejects a non-boolean value', () => {
+      const { error } = validate({ MOCK_PROVIDER_ENABLED: 'maybe' });
+      expect(error).toBeDefined();
+    });
+  });
 });

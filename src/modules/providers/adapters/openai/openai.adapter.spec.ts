@@ -288,6 +288,157 @@ describe('OpenAIAdapter (unit)', () => {
     });
   });
 
+  describe('completeStream() — usage, signal, errors', () => {
+    const request: GatewayRequest = {
+      model: 'gpt-4o-mini',
+      messages: [{ role: 'user', content: 'Hi' }],
+      tenantId: 'tenant-1',
+    };
+
+    function makeUsageChunk(
+      prompt: number,
+      completion: number,
+    ): OpenAI.Chat.Completions.ChatCompletionChunk {
+      return {
+        id: 'chatcmpl-test',
+        object: 'chat.completion.chunk',
+        created: 1234567890,
+        model: 'gpt-4o-mini',
+        choices: [],
+        usage: {
+          prompt_tokens: prompt,
+          completion_tokens: completion,
+          total_tokens: prompt + completion,
+        },
+      } as OpenAI.Chat.Completions.ChatCompletionChunk;
+    }
+
+    async function collect(
+      signal?: AbortSignal,
+    ): Promise<
+      import('../../../../common/dto/stream-chunk.dto').StreamChunk[]
+    > {
+      const out = [];
+      for await (const c of adapter.completeStream(request, FAKE_KEY, signal)) {
+        out.push(c);
+      }
+      return out;
+    }
+
+    it('puts the empty-choices usage chunk on the done chunk', async () => {
+      async function* fakeStream() {
+        yield makeChunk(null); // role chunk
+        yield makeChunk('hello');
+        yield makeChunk(' world');
+        yield makeChunk(null); // finish_reason chunk
+        yield makeUsageChunk(17, 2); // include_usage: choices: []
+      }
+      mockCreate.mockResolvedValue(fakeStream());
+
+      const chunks = await collect();
+
+      expect(chunks.map((c) => c.content)).toEqual(['hello', ' world', '']);
+      expect(chunks[0].usage).toBeUndefined();
+      expect(chunks[2]).toEqual({
+        content: '',
+        index: 2,
+        done: true,
+        usage: { promptTokens: 17, completionTokens: 2 },
+      });
+    });
+
+    it('sends stream_options.include_usage and forwards the signal', async () => {
+      async function* fakeStream() {
+        yield makeChunk('x');
+      }
+      mockCreate.mockResolvedValue(fakeStream());
+      const controller = new AbortController();
+
+      await collect(controller.signal);
+
+      expect(mockCreate).toHaveBeenCalledTimes(1);
+      const [params, options] = mockCreate.mock.calls[0] as [
+        Record<string, unknown>,
+        { signal?: AbortSignal },
+      ];
+      expect(params).toMatchObject({
+        stream: true,
+        stream_options: { include_usage: true },
+      });
+      expect(options.signal).toBe(controller.signal);
+    });
+
+    it('done chunk has no usage when the provider sent none', async () => {
+      async function* fakeStream() {
+        yield makeChunk('x');
+      }
+      mockCreate.mockResolvedValue(fakeStream());
+
+      const chunks = await collect();
+
+      expect(chunks[chunks.length - 1]).toEqual({
+        content: '',
+        index: 1,
+        done: true,
+      });
+    });
+
+    it('maps a 429 thrown before the first chunk to a GatewayError', async () => {
+      mockCreate.mockRejectedValue(makeApiError(429, 'slow down'));
+
+      await expect(collect()).rejects.toMatchObject({
+        code: 'rate_limit',
+        statusCode: 429,
+        retryable: true,
+        provider: 'openai',
+      });
+    });
+
+    it('maps an error thrown mid-stream to a GatewayError after the delivered chunks', async () => {
+      async function* fakeStream() {
+        yield makeChunk('partial');
+        throw makeApiError(503, 'overloaded');
+      }
+      mockCreate.mockResolvedValue(fakeStream());
+      const seen: string[] = [];
+
+      await expect(
+        (async () => {
+          for await (const c of adapter.completeStream(request, FAKE_KEY)) {
+            seen.push(c.content);
+          }
+        })(),
+      ).rejects.toMatchObject({
+        code: 'provider_unavailable',
+        statusCode: 503,
+      });
+      expect(seen).toEqual(['partial']);
+    });
+
+    it('ends quietly (no throw, no done chunk) when the signal was aborted', async () => {
+      const controller = new AbortController();
+      async function* fakeStream() {
+        yield makeChunk('partial');
+        controller.abort();
+        throw new Error('Request was aborted.');
+      }
+      mockCreate.mockResolvedValue(fakeStream());
+
+      const chunks = await collect(controller.signal);
+
+      expect(chunks.map((c) => c.content)).toEqual(['partial']);
+      expect(chunks.some((c) => c.done)).toBe(false);
+    });
+
+    it('ends quietly when create() itself rejects after an abort', async () => {
+      const controller = new AbortController();
+      controller.abort();
+      mockCreate.mockRejectedValue(new Error('Request was aborted.'));
+
+      await expect(collect(controller.signal)).resolves.toEqual([]);
+    });
+  });
+
   // ── mapError() ────────────────────────────────────────────────────────────
 
   describe('mapError()', () => {

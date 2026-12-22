@@ -43,4 +43,22 @@ export class AppConfigService {
   getAdminSecret(): string {
     return this.config.getOrThrow<string>('ADMIN_SECRET');
   }
+
+  /** USD per credit as a decimal string (validated by Joi; default 0.001). */
+  getUsdPerCredit(): string {
+    return this.config.get<string>('USD_PER_CREDIT') ?? '0.001';
+  }
+
+  /** Seconds a reservation stays held before the sweeper expires it (default 900). */
+  getReservationTtlSeconds(): number {
+    return this.config.get<number>('RESERVATION_TTL_SECONDS') ?? 900;
+  }
+
+  /** True only outside production (enforced by the Joi schema). */
+  isMockProviderEnabled(): boolean {
+    // Joi converts 'true' to a boolean; accept the raw string as well so the
+    // result does not depend on which source ConfigService resolves first.
+    const value = this.config.get<boolean | string>('MOCK_PROVIDER_ENABLED');
+    return value === true || value === 'true';
+  }
 }

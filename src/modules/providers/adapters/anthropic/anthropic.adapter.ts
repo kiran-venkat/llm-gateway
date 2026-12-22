@@ -8,7 +8,10 @@ import {
   Message,
 } from '../../../../common/dto/gateway-request.dto';
 import { GatewayResponse } from '../../../../common/dto/gateway-response.dto';
-import { StreamChunk } from '../../../../common/dto/stream-chunk.dto';
+import {
+  StreamChunk,
+  StreamChunkUsageUpdate,
+} from '../../../../common/dto/stream-chunk.dto';
 import { GatewayError } from '../../../../common/dto/gateway-error.dto';
 
 export class AnthropicAdapter implements IProviderAdapter {
@@ -62,50 +65,90 @@ export class AnthropicAdapter implements IProviderAdapter {
     }
   }
 
+  /**
+   * Usage: `message_start` carries `input_tokens`, which is yielded at once
+   * on a usage-only chunk (so a failure later still meters real prompt
+   * tokens); `message_delta` carries cumulative `output_tokens`. The done
+   * chunk carries both. `signal` aborts the HTTP request. Any SDK error,
+   * before or after the first chunk, is rethrown as a GatewayError, except
+   * after an abort, where the stream just ends (the client already left).
+   */
   async *completeStream(
     request: GatewayRequest,
     apiKey: string,
+    signal?: AbortSignal,
   ): AsyncIterable<StreamChunk> {
-    const client = new Anthropic({ apiKey });
+    try {
+      const client = new Anthropic({ apiKey });
 
-    // Same .find() / strip pattern as complete() — see comment above.
-    const systemMessage = request.messages.find(
-      (m) => m.role === 'system',
-    )?.content;
-    const messages = request.messages
-      .filter((m) => m.role !== 'system')
-      .map((m) => ({
-        role: m.role as 'user' | 'assistant',
-        content: m.content,
-      }));
+      // Same .find() / strip pattern as complete() — see comment above.
+      const systemMessage = request.messages.find(
+        (m) => m.role === 'system',
+      )?.content;
+      const messages = request.messages
+        .filter((m) => m.role !== 'system')
+        .map((m) => ({
+          role: m.role as 'user' | 'assistant',
+          content: m.content,
+        }));
 
-    const stream = client.messages.stream({
-      model: request.model,
-      max_tokens: request.maxTokens ?? 1024,
-      ...(systemMessage !== undefined && { system: systemMessage }),
-      messages,
-    });
+      const stream = client.messages.stream(
+        {
+          model: request.model,
+          max_tokens: request.maxTokens ?? 1024,
+          ...(systemMessage !== undefined && { system: systemMessage }),
+          messages,
+        },
+        { signal },
+      );
 
-    let chunkIndex = 0;
+      let chunkIndex = 0;
+      const usage: StreamChunkUsageUpdate = {};
 
-    for await (const event of stream) {
-      if (
-        event.type === 'content_block_delta' &&
-        event.delta.type === 'text_delta'
-      ) {
-        yield {
-          content: event.delta.text,
-          index: chunkIndex++,
-          done: false,
-        };
+      for await (const event of stream) {
+        if (event.type === 'message_start') {
+          const inputTokens = event.message.usage?.input_tokens;
+          if (typeof inputTokens === 'number') {
+            usage.promptTokens = inputTokens;
+            yield {
+              content: '',
+              index: chunkIndex,
+              done: false,
+              usage: { promptTokens: inputTokens },
+            };
+          }
+        } else if (event.type === 'message_delta') {
+          const outputTokens = event.usage?.output_tokens;
+          if (typeof outputTokens === 'number') {
+            usage.completionTokens = outputTokens;
+          }
+        } else if (
+          event.type === 'content_block_delta' &&
+          event.delta.type === 'text_delta'
+        ) {
+          yield {
+            content: event.delta.text,
+            index: chunkIndex++,
+            done: false,
+          };
+        }
       }
-    }
 
-    yield {
-      content: '',
-      index: chunkIndex,
-      done: true,
-    };
+      if (signal?.aborted) return;
+
+      const hasUsage =
+        usage.promptTokens !== undefined ||
+        usage.completionTokens !== undefined;
+      yield {
+        content: '',
+        index: chunkIndex,
+        done: true,
+        ...(hasUsage && { usage }),
+      };
+    } catch (err: unknown) {
+      if (signal?.aborted) return;
+      throw this.mapError(err);
+    }
   }
 
   estimateTokens(messages: Message[]): number {

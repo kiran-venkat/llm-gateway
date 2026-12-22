@@ -11,7 +11,7 @@ import { TenantContext } from '../../common/decorators/tenant-context.decorator'
 import { AuthContext } from '../../common/interfaces/auth-context.interface';
 import { AnalyticsService } from './analytics.service';
 import { CostQueryDto } from './dto/cost-query.dto';
-import { RequestsQueryDto } from './dto/requests-query.dto';
+import { REQUEST_STATUSES, RequestsQueryDto } from './dto/requests-query.dto';
 import { UsageQueryDto } from './dto/usage-query.dto';
 
 @ApiTags('Analytics')
@@ -78,7 +78,7 @@ export class AnalyticsController {
   @ApiQuery({
     name: 'status',
     required: false,
-    enum: ['success', 'error', 'cached', 'rate_limited'],
+    enum: REQUEST_STATUSES,
   })
   @ApiQuery({ name: 'start', required: false, example: '2026-03-01' })
   @ApiQuery({ name: 'end', required: false, example: '2026-03-31' })

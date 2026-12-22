@@ -9,14 +9,16 @@ import {
 } from 'class-validator';
 import { ApiProperty } from '@nestjs/swagger';
 
-export type ProviderName = 'openai' | 'anthropic' | 'gemini';
+export type ProviderName = 'openai' | 'anthropic' | 'gemini' | 'mock';
 
 export class UpsertProviderConfigDto {
   @ApiProperty({
     example: 'anthropic',
-    enum: ['openai', 'anthropic', 'gemini'],
+    enum: ['openai', 'anthropic', 'gemini', 'mock'],
+    description:
+      "'mock' is accepted but only usable when MOCK_PROVIDER_ENABLED=true",
   })
-  @IsEnum(['openai', 'anthropic', 'gemini'])
+  @IsEnum(['openai', 'anthropic', 'gemini', 'mock'])
   provider: ProviderName;
 
   @ApiProperty({

@@ -24,6 +24,7 @@ import { ApiKeysRepository } from '../api-keys/api-keys.repository';
 import { ApiKeysService } from '../api-keys/api-keys.service';
 import { TenantsRepository } from '../tenants/tenants.repository';
 import { TenantsService } from '../tenants/tenants.service';
+import { LedgerService } from '../billing/ledger/ledger.service';
 import { AuthGuard } from '../../common/guards/auth.guard';
 import { AuthContext } from '../../common/interfaces/auth-context.interface';
 
@@ -125,10 +126,20 @@ describe('Auth integration — full round-trip', () => {
       slug: '',
       name: '',
     }));
-    const tenantRepo = new TenantsRepository({
+    const fakePrisma = {
       tenant: tenantDelegate,
-    } as unknown as PrismaService);
-    tenantsService = new TenantsService(tenantRepo);
+      // Tenant creation provisions the billing ledger in a transaction.
+      $transaction: <T>(fn: (tx: unknown) => Promise<T>): Promise<T> =>
+        fn({ tenant: tenantDelegate }),
+    };
+    const tenantRepo = new TenantsRepository(
+      fakePrisma as unknown as PrismaService,
+    );
+    const ledgerStub = { ensureTenantLedger: jest.fn() };
+    tenantsService = new TenantsService(
+      tenantRepo,
+      ledgerStub as unknown as LedgerService,
+    );
 
     // ── ApiKey side ───────────────────────────────────────────────────────────
     const apiKeyDelegate = makeInMemoryDelegate<ApiKey>(() => ({

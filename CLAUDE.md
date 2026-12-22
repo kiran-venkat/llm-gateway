@@ -565,6 +565,153 @@ reads all latency samples for the previous day, computes exact
 p95, and upserts into usage_daily. Values are slightly stale
 intraday but exact after close. Acceptable for analytics use cases.
 
+### StreamService defers flushHeaders until first chunk
+
+Date: Billing slice 2a
+Reason: If SSE headers are flushed before the provider produces anything, a
+provider that fails immediately can only be reported as HTTP 200 + an in-band
+`{"error":true}` event, which clients and load balancers read as success.
+proxy() now pulls the first chunk, and only then sets the SSE headers and
+calls flushHeaders(). A failure before the first chunk sends nothing: proxy()
+rethrows and the controller returns a real status (503 for
+provider_unavailable) through GlobalExceptionFilter. After the first chunk the
+old rule holds (status is on the wire, errors go in-band). Trade-off: time to
+headers now equals time to first token, which SSE clients do not notice.
+Related: proxy() always reports a StreamOutcome (success | error_before_output |
+error_midstream | client_disconnected) through onComplete, exactly once, so
+every stream is metered. For error_before_output onComplete runs just before
+the rethrow (nothing was sent, so nothing is blocked). On client `close`
+it aborts the AbortController whose signal the adapter received and never
+writes to the closed response. Do not move flushHeaders() back above the
+first `next()`.
+
+### Real adapters report stream usage and end quietly on abort
+
+Date: Billing slice 2b
+Reason: Each adapter's completeStream() asks for provider usage (OpenAI
+`stream_options.include_usage`, Anthropic `message_start`/`message_delta`,
+Gemini `usageMetadata`), forwards the AbortSignal to the SDK, and wraps its
+whole body so any SDK error, before or after the first chunk, is rethrown as
+`this.mapError(err)`. That is why a provider 429 on a stream is HTTP 429, not
+500. Exception: if `signal.aborted`, the generator returns without throwing
+(the client already left; StreamService records client_disconnected).
+Usage-only chunks (empty content, not done) are never written and never
+flush headers; usage counts as `provider` only when the done chunk carries
+it. See the StreamChunk doc comment. Pre-output `error` rows get costUsd 0 in
+UsageJob. Do not move mapError() back out of the stream path, and do not let
+usage-only chunks flush headers.
+
+### usage_events is the billing source of truth; ids are server-generated
+
+Date: Billing slice 3
+Reason: `requests.id` used to be the client's `X-Request-Id`, so a non-UUID
+value broke metering and a reused one silently dropped it (a free call).
+RequestIdMiddleware now also generates `req.usageEventId` (UUID v4) and
+returns it as `X-Usage-Event-Id`. It is the primary key of both the
+`requests` row and the `usage_events` row and the billing idempotency key.
+The client's `X-Request-Id` is still honoured and echoed, and stored in
+`requests."clientRequestId"` / `usage_events.client_request_id`, but trusted
+for nothing. `usage_events` (snake_case, append-only via trigger, text +
+CHECK instead of enums) is written by `UsageRecorder` with
+`INSERT … ON CONFLICT (id) DO NOTHING`; same id + different payload hash →
+`usage_ingest_conflicts`, first write wins. The insert runs after the
+response has finished (`res` 'finish'/'close'), never before; a DB error
+goes to the Bull `billing-settle` queue (jobId = event id). Metered: every
+request that reaches GatewayService, plus cache hits. Not metered: requests
+rejected by guards or validation. The `UsageJob` → `requests`/`usage_daily`
+flow is analytics only. Do not key billing on the client id, and do not
+UPDATE or DELETE usage_events (tests clean up with TRUNCATE).
+
+### Rating is telescoped integer maths inside the record transaction; versions immutable once effective
+
+Date: Billing slice 4
+Reason: `UsageRecorder.record()` is ONE interactive transaction: insert the
+usage event; only if it was inserted, `UsageRater` looks up the rate-card
+version effective at the event's STORED `occurred_at` (tenant card if it
+prices the model in both directions, else the default card, else
+`unknown_model`), locks and advances `usage_period_totals` with
+`INSERT … ON CONFLICT DO UPDATE … RETURNING` (before = new − event), rates,
+and inserts the append-only `usage_charges` row. A duplicate or conflict
+touches nothing; a rating error rolls the event back too, so "event exists"
+⇔ "event rated" (I4). Rating (`billing/rating/rating.ts`) is pure BigInt:
+each line is cumulative(after) − cumulative(before) over period-to-date
+tokens, with total = ceil(exactCum × (10000+m) / 1e7) and
+base = floor(total × 10000 / (10000+m)), so per-event charges sum exactly to
+the price of the period total in any order and markup is never negative.
+Do not round per event, and do not compute base as its own ceil (that makes
+the markup line go negative). Rate-card versions are immutable once
+`effective_from <= now()` (trigger), except inside the transaction that
+created them; new prices are a new future version via
+`POST /api/v1/admin/rate-cards/:id/versions`. A version is a complete price
+list, so a new version must re-list every priced model or name it in
+remove_models (else 422), and must start after the card's latest version. Customer prices live only in rate cards; `model_pricing` stays COGS.
+
+### Ledger balances are maintained by a posting trigger; LedgerService is the only writer; postings sorted by account id
+
+Date: Billing slice 5
+Reason: Overspend must be impossible even for code that bypasses the
+service, so the database holds the invariants. `ledger_accounts.balance`
+(BIGINT µcr, normal-side orientation; postings are + debit, − credit) is
+changed ONLY by the AFTER INSERT trigger on `ledger_postings`, which locks
+the account row, rejects a posting to another tenant's account, raises
+`check_violation` if `balance >= min_balance` would break, then updates
+balance and version. A guard trigger rejects any other UPDATE of balance
+or version. Deferred constraint triggers reject at COMMIT any entry that
+does not sum to 0 or has fewer than 2 postings; `journal_entries` and
+`ledger_postings` are append-only. `LedgerService.post(tx | null, …)`
+(`billing/ledger/`) is the only writer: it is idempotent on
+`idempotency_key` (same request hash → replay, else 409), inserts the
+postings of an entry in one INSERT **sorted by account id** (the trigger
+locks in that order, so concurrent entries on one tenant cannot deadlock),
+and maps the min_balance violation to `InsufficientCreditsError` (402) and
+deadlocks/timeouts to `LedgerContentionError` (503, retryable, no silent
+retry). The trigger's lock is `FOR NO KEY UPDATE`, never `FOR UPDATE`: the
+posting's FK check holds `FOR KEY SHARE` on the same account row, and
+`FOR UPDATE` against that deadlocks under concurrency. Tenants get a
+billing account + 8 ledger accounts in the tenant-creation transaction
+(`ensureTenantLedger`, idempotent; also lazily on grant and wallet reads).
+Do not write balances anywhere else, do not UPDATE/DELETE journal rows
+(corrections are new entries), and do not change the posting sort or the
+lock mode.
+
+### Reserve in GatewayService after routing; settle/release inside record(); fixed lock order; fail closed on unpriced models
+
+Date: Billing slice 6a
+Reason: A guard runs before validation and routing, so it cannot know the
+resolved model's price; `ReservationService.reserve()` therefore runs in
+`GatewayService` after routing and the adapter lookup and before the provider
+call. Cache hits take no reservation. No rate-card price for the resolved
+model → 422 `model_not_priced`; not enough spendable credit → 402
+`insufficient_credits`; neither is sent to the provider nor metered. The
+reservation is a proven upper bound (`reservationBound()`: prompt bound + the
+`max_tokens` that is injected and sent, priced at current period totals,
++2 µcr) and returns `X-Credits-Reserved` / `X-Credits-Available`. Settle,
+overrun, direct settle and release all happen in `SettlementService.settle()`
+inside `UsageRecorder.record()`'s transaction, with the reservation's
+rate-card version. The sweeper (cron → Bull `reservation-sweep`) expires
+overdue held reservations. Every billing transaction locks in this order:
+the tenant's ledger accounts (sorted by id, `FOR NO KEY UPDATE`) →
+reservation row (`FOR UPDATE`; sweeper `SKIP LOCKED`) → budgets (slice 7) →
+`usage_period_totals`. Enforcement has no off switch; existing tenants need
+a grant. Do not move reservation into a guard, do not settle outside the
+record transaction, and do not change the lock order.
+
+### Synchronous credit reservation in Postgres (ADR-006); invariants are production checks
+
+Date: Billing slice 6b
+Reason: The reserve step deliberately breaks ADR-002 ("never block the hot
+path with DB writes") because "overspend impossible" cannot be async; see
+`docs/decisions/ADR-006-synchronous-credit-reservation.md` for the measured
+cost (`npm run bench:reserve`) and why Postgres beats a Redis Lua counter
+here (durability, same transaction as the ledger, DB-enforced floor). The
+billing invariants (I1–I6, trial balance, reservations ↔ ledger, ledger
+snapshot) live in `src/modules/billing/invariants/` as `InvariantsService`,
+one method per check, returning violating rows under stable check codes
+(slice 9 reconciliation stores them; never rename a code). Proof lives in
+`npm run test:concurrency` (not in `test:int` or CI). Do not move the
+reservation to Redis, and do not copy the invariant SQL into tests: call
+the service.
+
 ## Current Phase
 
 V1 COMPLETE (T01–T56). V2 IN PROGRESS.
@@ -589,90 +736,6 @@ Sprint S5: PLANNED (T82–T86) — Semantic cache
 
 ---
 
-## PRODUCTION DEPLOYMENT
+## Deployment
 
-### Infrastructure
-- Platform: AWS Elastic Beanstalk (Docker, Amazon Linux 2)
-- Region: ap-south-1 (Mumbai)
-- Instance: t3.micro EC2 (single instance, no load balancer)
-- Database: RDS PostgreSQL 16 (db.t3.micro)
-- Cache: ElastiCache Redis 7 (cache.t3.micro)
-- Dashboard: S3 Static Website
-
-### Live URLs
-- API: http://llm-gateway-prod.eba-cd8vjbc9.ap-south-1.elasticbeanstalk.com
-- Dashboard: http://llm-gateway-dashboard-937083180480.s3-website.ap-south-1.amazonaws.com
-- Health: /health
-- Docs: /api/docs
-
-### AWS Resource IDs
-- EB Environment: e-8mrjfynmsv
-- EB Application: llm-gateway
-- RDS Identifier: llm-gateway-db
-- RDS Endpoint: llm-gateway-db.c9yy6u48ofas.ap-south-1.rds.amazonaws.com
-- ElastiCache: llm-gateway-redis
-- Redis Endpoint: llm-gateway-redis.rprakl.0001.aps1.cache.amazonaws.com
-- S3 Bucket: llm-gateway-dashboard-937083180480
-- EC2 Instance: i-04bf5e2627076b541
-- EC2 Public IP: 15.207.135.248
-- EB Security Group: sg-06766696fa4fc4531
-- RDS/Redis Security Group: sg-0a68ef2d0064bc41f
-
-### Production Credentials (DO NOT COMMIT)
-- DB Password: GatewayProd2026Secure
-- Admin Secret: LLMGatewayAdmin2026
-- Encryption Key: 97d72adb59135cea74b1ab63036cc54735ffc1b91c7fd9296f4cc5633f8ca5ad
-- Production API Key: lgk_cc2fd1f97791fe77a4fb4c1a59cd54c130f6ddfb7c8fb650adf52cfde4ad1616
-- Production Tenant ID: 32142ec5-691a-4ab2-9797-cdb8e8fbff58
-
-### Security Group Rules
-- sg-06766696fa4fc4531 (EB): allows inbound 80, 3000 from 0.0.0.0/0
-- sg-0a68ef2d0064bc41f (RDS/Redis): allows inbound 5432 and 6379
-  from sg-06766696fa4fc4531 only
-- Your local IP (49.206.98.145) allowed on 5432 for migrations
-
-### Deployment Commands
-```bash
-# Check status
-eb status llm-gateway-prod
-
-# Deploy backend changes
-git checkout main && git merge dev && git push origin main
-eb deploy
-
-# Deploy dashboard changes
-cd dashboard
-VITE_API_URL=http://llm-gateway-prod.eba-cd8vjbc9.ap-south-1.elasticbeanstalk.com npm run build
-aws s3 sync dist/ s3://llm-gateway-dashboard-937083180480
-
-# Check logs
-eb logs --all
-
-# Run migrations
-DATABASE_URL=postgresql://gateway:GatewayProd2026Secure@llm-gateway-db.c9yy6u48ofas.ap-south-1.rds.amazonaws.com:5432/llmgateway npx prisma migrate deploy
-
-# SSH into EC2
-eb ssh llm-gateway-prod
-```
-
-### Known Issues Fixed
-- Node 18 crypto polyfill: globalThis.crypto guard in main.ts
-- docker-compose.yml renamed to docker-compose.local.yml
-  (EB was running local postgres/redis instead of RDS/ElastiCache)
-- Dockerfile uses node:20-alpine (not 18)
-- RDS password has no special characters (! causes zsh issues)
-
-### Monthly Cost Estimate
-```
-RDS db.t3.micro:        FREE (12 months free tier)
-ElastiCache t3.micro:   FREE (12 months free tier)
-EC2 t3.micro:           ~$8-10/month
-S3 storage + requests:  ~$0.50/month
-Data transfer:          ~$1-2/month
-Total:                  ~$10-12/month
-
-After free tier expires:
-RDS:                    ~$15/month
-ElastiCache:            ~$12/month
-Total:                  ~$37-40/month
-```
+The AWS deployment (Elastic Beanstalk, RDS, ElastiCache, S3) was retired in December 2026 and its account deleted. Everything runs locally; see README.md. There is no deploy workflow.

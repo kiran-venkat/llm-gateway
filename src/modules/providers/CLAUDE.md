@@ -47,6 +47,12 @@ See [ADR-001](../../../docs/decisions/ADR-001-provider-adapter-pattern.md).
 **OpenAI:**
 - Most permissive SDK; closest to the gateway's internal message format.
 
+**Mock (`adapters/mock/`):**
+- Offline, free, deterministic. Registered only when `MOCK_PROVIDER_ENABLED=true`;
+  config validation refuses that flag in production. Models: any `mock-*`.
+- Behaviour driven by `[[mock:...]]` directives in the last user message (see README).
+- `ProviderStatusService` reports it `active` without decrypting or probing.
+
 ## Guard rules (ADR-005)
 
 ```

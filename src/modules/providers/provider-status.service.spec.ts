@@ -164,6 +164,30 @@ describe('ProviderStatusService', () => {
   // ── checkProvider ────────────────────────────────────────────────────────
 
   describe('checkProvider', () => {
+    it('reports mock as active without decrypting or probing', async () => {
+      const svc = makeService(
+        makeRedisMock(),
+        makeRepoMock(),
+        makeConfigMock(),
+      );
+      const probeSpy = jest.spyOn(svc, 'probe');
+      // An undecryptable key proves decrypt() is never called for mock.
+      const config = {
+        ...makeConfig('mock'),
+        apiKeyEncrypted: 'not-hex',
+        apiKeyIv: 'bad',
+      };
+
+      const result = await svc.checkProvider(config, TEST_KEY);
+
+      expect(result).toEqual({
+        provider: 'mock',
+        status: 'active',
+        latencyMs: 0,
+      });
+      expect(probeSpy).not.toHaveBeenCalled();
+    });
+
     it('returns active when probe resolves quickly', async () => {
       const svc = makeService(
         makeRedisMock(),
