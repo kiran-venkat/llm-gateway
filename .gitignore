@@ -80,17 +80,23 @@ node_modules/
 # Build
 dist/
 build/
+.next/
 
 # Environment
 .env
 .env.local
-.env.*.localopenapi.json
+.env.*.local
+
+# Generated API spec
+openapi.json
 
 # Elastic Beanstalk Files
 .elasticbeanstalk/*
 !.elasticbeanstalk/*.cfg.yml
 !.elasticbeanstalk/*.global.yml
+
 # Python
+.venv/
 voice-agent/__pycache__/
 voice-agent/**/__pycache__/
 voice-agent/**/*.pyc
