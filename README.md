@@ -2,18 +2,9 @@
 
 A production-grade API gateway that sits between your applications and LLM providers — OpenAI, Anthropic, and Gemini. It provides a single OpenAI-compatible endpoint with auth, tenant isolation, sliding-window rate limiting, exact-match response caching, cost tracking, and a React dashboard, all without the vendor lock-in of managed solutions like LiteLLM Cloud, Portkey, or Helicone. You own the infrastructure, the data, and the routing logic.
 
-## Live Deployment
+## Deployment
 
-Running on AWS (ap-south-1):
-
-| Resource  | URL |
-|-----------|-----|
-| API       | http://llm-gateway-prod.eba-cd8vjbc9.ap-south-1.elasticbeanstalk.com |
-| Dashboard | http://llm-gateway-dashboard-937083180480.s3-website.ap-south-1.amazonaws.com |
-| Health    | http://llm-gateway-prod.eba-cd8vjbc9.ap-south-1.elasticbeanstalk.com/health |
-| API Docs  | http://llm-gateway-prod.eba-cd8vjbc9.ap-south-1.elasticbeanstalk.com/api/docs |
-
-Stack: Elastic Beanstalk (Docker, t3.micro) · RDS PostgreSQL 16 · ElastiCache Redis 7 · S3 static dashboard
+The gateway was previously deployed on AWS (Elastic Beanstalk on Docker, RDS PostgreSQL 16, ElastiCache Redis 7, S3 for the dashboard). That deployment has been retired; everything now runs locally. See "Billing dev environment" below for a reproducible local setup with the offline mock provider.
 
 ## Architecture
 
