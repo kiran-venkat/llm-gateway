@@ -1177,3 +1177,17 @@ Only claim what a script in the repo reproduces. Record results here as slices l
   - Slice 9 must: list failed `billing-settle` jobs as findings and reuse the
     `InvariantsService` check codes.
 
+- 2026-12-24: **public demo** (`feat/public-demo`, not a billing slice; see
+  `docs/deploy.md`). Proposed narrowing of D14 for planning review: demo
+  tenants (`tenants."isDemo"`, set at insert, immutable by trigger) are deleted
+  whole after 24 h by `demo_purge_tenant()`. The append-only and no-delete
+  triggers on `usage_events`, `usage_charges`, `journal_entries`,
+  `ledger_postings`, `ledger_accounts` and `reservations` allow a DELETE only
+  inside that function, only for that demo tenant; UPDATE stays blocked for
+  everyone and real tenants are unchanged. Removing a tenant with all its
+  events, charges, entries and accounts leaves I1–I6, the trial balance and
+  reservations ↔ ledger with nothing to disagree about (proved in
+  `test/integration/demo.int-spec.ts` with `InvariantsService.runAll()`).
+  Also fixed: the Gemini adapter now sends the reserved `max_tokens` as
+  `maxOutputTokens` (it sent no limit before, so a Gemini reservation was not
+  an upper bound on output).

@@ -1,0 +1,87 @@
+# Render Blueprint: the gateway API (free Docker web service) and its Redis
+# (free Key Value). Postgres is on Neon, not Render (Render's free Postgres is
+# deleted after 30 days). See docs/deploy.md.
+#
+# Free-plan limits: 512 MB RAM, 0.1 CPU; the service sleeps after 15 minutes
+# without traffic and takes about a minute to wake. Key Value free is 25 MB,
+# in memory only: a restart can wipe it, which costs nothing important (auth
+# cache, rate-limit windows, response cache, queued jobs). Money and the demo
+# caps live in Postgres.
+#
+# Secrets use `sync: false`: Render asks for them when the Blueprint is
+# created and never reads them from this file.
+services:
+  - type: web
+    name: llm-gateway-api
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    autoDeployTrigger: commit
+    branch: main
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: llm-gateway-redis
+          property: connectionString
+      # Neon (direct, not pooled) connection string with sslmode=require.
+      - key: DATABASE_URL
+        sync: false
+      # 64 lowercase hex chars: openssl rand -hex 32
+      - key: ENCRYPTION_KEY
+        sync: false
+      - key: ADMIN_SECRET
+        sync: false
+      # The Vercel dashboard URL(s), comma-separated.
+      - key: CORS_ORIGIN
+        sync: false
+      # Render's proxy appends to X-Forwarded-For. Verify after the first
+      # deploy (docs/deploy.md, "Check the client IP").
+      - key: TRUST_PROXY_HOPS
+        value: "1"
+      - key: MOCK_PROVIDER_ENABLED
+        value: "false"
+      # ── Public demo ──
+      - key: DEMO_MODE
+        value: "true"
+      # Kill switch: set to false to stop new sessions.
+      - key: DEMO_SESSIONS_ENABLED
+        value: "true"
+      - key: DEMO_PROVIDER
+        value: gemini
+      - key: DEMO_GEMINI_API_KEY
+        sync: false
+      - key: TURNSTILE_SECRET_KEY
+        sync: false
+      - key: DEMO_IP_SALT
+        sync: false
+      - key: DEMO_ALLOWED_MODELS
+        value: gemini-3.5-flash-lite
+      - key: DEMO_RPM
+        value: "5"
+      - key: DEMO_TPM
+        value: "20000"
+      - key: DEMO_MAX_TOKENS
+        value: "512"
+      - key: DEMO_CREDIT_GRANT
+        value: "10"
+      - key: DEMO_KEY_TTL_MINUTES
+        value: "30"
+      - key: DEMO_SESSIONS_PER_IP_PER_DAY
+        value: "3"
+      - key: DEMO_SESSIONS_PER_DAY
+        value: "100"
+      - key: DEMO_RETENTION_HOURS
+        value: "24"
+
+  - type: keyvalue
+    name: llm-gateway-redis
+    plan: free
+    # Bull keeps its queues here; never evict keys silently.
+    maxmemoryPolicy: noeviction
+    # Private network only: no connections from the public internet.
+    ipAllowList: []
