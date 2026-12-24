@@ -46,14 +46,10 @@ If you added a new table or new required data (e.g. model pricing rows), update
 
 ### 5. Deploy migration to production
 
-Run migrations **before** deploying code that depends on new columns/tables:
-
-```bash
-DATABASE_URL=postgresql://gateway:GatewayProd2026Secure@llm-gateway-db.c9yy6u48ofas.ap-south-1.rds.amazonaws.com:5432/llmgateway \
-  npx prisma migrate deploy
-```
-
-See the full production deployment guide: [`.claude/commands/deploy.md`](./deploy.md)
+Production (the public demo on Neon) applies migrations automatically: the
+container runs `prisma migrate deploy` before starting the server. Keep
+migrations additive so the previous version keeps working during a deploy.
+See [`docs/deploy.md`](../../docs/deploy.md).
 
 ## Common patterns
 
