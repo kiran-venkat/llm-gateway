@@ -14,7 +14,15 @@ export class TenantsService {
     private readonly ledger: LedgerService,
   ) {}
 
-  async create(dto: CreateTenantDto): Promise<Tenant> {
+  /**
+   * `options.isDemo` marks a public demo tenant (DemoService only). The flag
+   * is immutable once inserted (DB trigger), and only demo tenants can be
+   * purged.
+   */
+  async create(
+    dto: CreateTenantDto,
+    options: { isDemo?: boolean } = {},
+  ): Promise<Tenant> {
     if (!SLUG_PATTERN.test(dto.slug)) {
       throw new HttpException(
         'slug must contain only lowercase letters, numbers, and hyphens',
@@ -29,6 +37,7 @@ export class TenantsService {
         name: dto.name,
         slug: dto.slug,
         plan: dto.plan ?? 'free',
+        ...(options.isDemo === true && { isDemo: true }),
         ...(dto.monthly_budget_usd !== undefined && {
           monthlyBudgetUsd: dto.monthly_budget_usd,
         }),

@@ -13,5 +13,7 @@ import { WalletService } from './wallet.service';
   imports: [ApiKeysModule, TenantsModule, LedgerModule],
   controllers: [WalletAdminController, BillingWalletController],
   providers: [WalletRepository, WalletService],
+  // DemoModule grants each demo tenant its credits through WalletService.
+  exports: [WalletService],
 })
 export class WalletModule {}

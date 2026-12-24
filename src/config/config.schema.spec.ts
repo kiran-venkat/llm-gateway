@@ -267,4 +267,91 @@ describe('configValidationSchema', () => {
       expect(error).toBeDefined();
     });
   });
+
+  describe('CORS_ORIGIN and TRUST_PROXY_HOPS', () => {
+    it('default to the Vite dev server and 0', () => {
+      const { value, error } = validate();
+      expect(error).toBeUndefined();
+      expect(value.CORS_ORIGIN).toBe('http://localhost:5173');
+      expect(value.TRUST_PROXY_HOPS).toBe(0);
+    });
+
+    it('rejects a negative TRUST_PROXY_HOPS', () => {
+      expect(validate({ TRUST_PROXY_HOPS: -1 }).error).toBeDefined();
+    });
+  });
+
+  describe('public demo', () => {
+    const DEMO_ON: EnvShape = {
+      DEMO_MODE: 'true',
+      DEMO_GEMINI_API_KEY: 'AIza-dummy',
+      TURNSTILE_SECRET_KEY: '1x0000000000000000000000000000000AA',
+      DEMO_IP_SALT: 'a-long-random-salt-value',
+    };
+
+    it('is off by default and needs no demo secrets', () => {
+      const { value, error } = validate();
+      expect(error).toBeUndefined();
+      expect(value.DEMO_MODE).toBe(false);
+      expect(value.DEMO_SESSIONS_ENABLED).toBe(true);
+    });
+
+    it('applies the documented defaults', () => {
+      const { value, error } = validate(DEMO_ON);
+      expect(error).toBeUndefined();
+      expect(value).toMatchObject({
+        DEMO_PROVIDER: 'gemini',
+        DEMO_ALLOWED_MODELS: 'gemini-3.5-flash-lite',
+        DEMO_RPM: 5,
+        DEMO_TPM: 20_000,
+        DEMO_MAX_TOKENS: 512,
+        DEMO_CREDIT_GRANT: '10',
+        DEMO_KEY_TTL_MINUTES: 30,
+        DEMO_SESSIONS_PER_IP_PER_DAY: 3,
+        DEMO_SESSIONS_PER_DAY: 100,
+        DEMO_RETENTION_HOURS: 24,
+      });
+    });
+
+    it.each(['DEMO_GEMINI_API_KEY', 'TURNSTILE_SECRET_KEY', 'DEMO_IP_SALT'])(
+      'requires %s when DEMO_MODE=true',
+      (key) => {
+        const { error } = validate({ ...DEMO_ON, [key]: undefined });
+        expect(error?.message).toContain(key);
+      },
+    );
+
+    it('does not need the Gemini key when the demo provider is mock (tests)', () => {
+      const { error } = validate({
+        ...DEMO_ON,
+        DEMO_PROVIDER: 'mock',
+        DEMO_GEMINI_API_KEY: undefined,
+      });
+      expect(error).toBeUndefined();
+    });
+
+    it('refuses DEMO_PROVIDER=mock in production', () => {
+      const { error } = validate({
+        ...DEMO_ON,
+        NODE_ENV: 'production',
+        DEMO_PROVIDER: 'mock',
+      });
+      expect(error?.message).toContain('DEMO_PROVIDER must not be mock');
+    });
+
+    it('rejects a short DEMO_IP_SALT', () => {
+      expect(
+        validate({ ...DEMO_ON, DEMO_IP_SALT: 'short' }).error,
+      ).toBeDefined();
+    });
+
+    it.each(['0', '-1', '1.1234567', 'ten'])(
+      'rejects DEMO_CREDIT_GRANT=%s',
+      (amount) => {
+        expect(
+          validate({ ...DEMO_ON, DEMO_CREDIT_GRANT: amount }).error,
+        ).toBeDefined();
+      },
+    );
+  });
 });

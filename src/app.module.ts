@@ -14,6 +14,7 @@ import { HealthModule } from './health/health.module';
 import { RatingModule } from './modules/billing/rating/rating.module';
 import { WalletModule } from './modules/billing/wallet/wallet.module';
 import { InvariantsModule } from './modules/billing/invariants/invariants.module';
+import { DemoModule } from './modules/demo/demo.module';
 
 @Module({
   imports: [
@@ -42,6 +43,7 @@ import { InvariantsModule } from './modules/billing/invariants/invariants.module
     RatingModule,
     WalletModule,
     InvariantsModule,
+    DemoModule,
     HealthModule,
   ],
 })

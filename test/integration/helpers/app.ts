@@ -1,6 +1,6 @@
 import { INestApplication } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { Test } from '@nestjs/testing';
+import { Test, TestingModuleBuilder } from '@nestjs/testing';
 import { getQueueToken } from '@nestjs/bull';
 import { getRedisConnectionToken } from '@nestjs-modules/ioredis';
 import { Queue } from 'bull';
@@ -8,7 +8,10 @@ import { Redis } from 'ioredis';
 import { Server } from 'http';
 import { AppModule } from '../../../src/app.module';
 import { applyGlobalPipesAndFilters } from '../../../src/app.setup';
-import { AppConfigService } from '../../../src/config/config.service';
+import {
+  AppConfigService,
+  DemoConfig,
+} from '../../../src/config/config.service';
 import { PrismaService } from '../../../src/prisma/prisma.service';
 import { waitFor } from './wait';
 
@@ -19,6 +22,7 @@ const QUEUE_NAMES = [
   'daily-close',
   'billing-settle',
   'reservation-sweep',
+  'demo-cleanup',
 ] as const;
 
 export interface TestApp {
@@ -37,6 +41,13 @@ export interface BootOptions {
   mockEnabled?: boolean;
   /** Override RESERVATION_TTL_SECONDS for this app only (sweeper tests). */
   reservationTtlSeconds?: number;
+  /**
+   * Override DEMO_* settings. Read on every getDemoConfig() call, so a test
+   * may mutate this object between requests.
+   */
+  demo?: Partial<DemoConfig>;
+  /** Extra provider overrides (e.g. a fake TurnstileClient). */
+  configure?: (builder: TestingModuleBuilder) => TestingModuleBuilder;
 }
 
 /**
@@ -49,11 +60,16 @@ export async function bootApp(options: BootOptions = {}): Promise<TestApp> {
 
   if (
     options.mockEnabled !== undefined ||
-    options.reservationTtlSeconds !== undefined
+    options.reservationTtlSeconds !== undefined ||
+    options.demo !== undefined
   ) {
     const mockEnabled = options.mockEnabled;
     const ttl = options.reservationTtlSeconds;
+    const demo = options.demo;
     class OverriddenConfig extends AppConfigService {
+      getDemoConfig(): DemoConfig {
+        return { ...super.getDemoConfig(), ...demo };
+      }
       isMockProviderEnabled(): boolean {
         return mockEnabled ?? super.isMockProviderEnabled();
       }
@@ -66,6 +82,8 @@ export async function bootApp(options: BootOptions = {}): Promise<TestApp> {
       inject: [ConfigService],
     });
   }
+
+  if (options.configure) builder = options.configure(builder);
 
   const moduleRef = await builder.compile();
   // Scenario tests trigger expected provider errors; keep output quiet unless
