@@ -1,6 +1,9 @@
 import { Redis } from 'ioredis';
 import { ProviderConfig } from '@prisma/client';
-import { ProviderStatusService } from './provider-status.service';
+import {
+  GEMINI_MODELS_URL,
+  ProviderStatusService,
+} from './provider-status.service';
 import { ProviderConfigsRepository } from './provider-configs.repository';
 import { AppConfigService } from '../../config/config.service';
 import { encrypt } from '../../common/utils/encryption.util';
@@ -332,6 +335,28 @@ describe('ProviderStatusService', () => {
       await svc.probe('gemini', 'key');
 
       expect(spy).toHaveBeenCalledWith('key');
+    });
+
+    it('probeGemini lists models with the key in a header (no generation)', async () => {
+      const svc = makeService(
+        makeRedisMock(),
+        makeRepoMock(),
+        makeConfigMock(),
+      );
+      const fetchSpy = jest
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValue(new Response('{"models":[]}', { status: 200 }));
+      try {
+        await svc.probeGemini('AIza-key');
+        const [url, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
+        expect(url).toBe(GEMINI_MODELS_URL);
+        expect(init.headers).toEqual({ 'x-goog-api-key': 'AIza-key' });
+
+        fetchSpy.mockResolvedValue(new Response('denied', { status: 403 }));
+        await expect(svc.probeGemini('bad')).rejects.toThrow('HTTP 403');
+      } finally {
+        fetchSpy.mockRestore();
+      }
     });
 
     it('throws for unknown provider', async () => {

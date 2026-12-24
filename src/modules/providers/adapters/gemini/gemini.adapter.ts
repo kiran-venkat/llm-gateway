@@ -27,7 +27,7 @@ export class GeminiAdapter implements IProviderAdapter {
   ): Promise<GatewayResponse> {
     try {
       const genai = new GoogleGenerativeAI(apiKey);
-      const model = genai.getGenerativeModel({ model: request.model });
+      const model = genai.getGenerativeModel(this.modelParams(request));
       const geminiMessages = this.translateMessages(request.messages);
 
       const resp = await model.generateContent({ contents: geminiMessages });
@@ -65,7 +65,7 @@ export class GeminiAdapter implements IProviderAdapter {
   ): AsyncIterable<StreamChunk> {
     try {
       const genai = new GoogleGenerativeAI(apiKey);
-      const model = genai.getGenerativeModel({ model: request.model });
+      const model = genai.getGenerativeModel(this.modelParams(request));
       const geminiMessages = this.translateMessages(request.messages);
 
       const streamResp = await model.generateContentStream(
@@ -115,6 +115,28 @@ export class GeminiAdapter implements IProviderAdapter {
       if (signal?.aborted) return;
       throw this.mapError(err);
     }
+  }
+
+  /**
+   * Model name plus generationConfig. maxOutputTokens carries the max_tokens
+   * the gateway reserved credits for (D5), so the reservation stays an upper
+   * bound; without it Gemini would use its own (much larger) default.
+   */
+  modelParams(request: GatewayRequest): {
+    model: string;
+    generationConfig?: { maxOutputTokens?: number; temperature?: number };
+  } {
+    const generationConfig = {
+      ...(request.maxTokens !== undefined && {
+        maxOutputTokens: request.maxTokens,
+      }),
+      ...(request.temperature !== undefined && {
+        temperature: request.temperature,
+      }),
+    };
+    return Object.keys(generationConfig).length > 0
+      ? { model: request.model, generationConfig }
+      : { model: request.model };
   }
 
   estimateTokens(messages: Message[]): number {
