@@ -43,6 +43,10 @@ See [ADR-001](../../../docs/decisions/ADR-001-provider-adapter-pattern.md).
 - `translateMessages()` is `public` specifically for direct unit testing.
 - `mapError()` uses `string.includes()` — Gemini SDK surfaces errors as plain `Error`
   objects with status codes embedded in the message string, not structured error types.
+- `max_tokens` → `generationConfig.maxOutputTokens` (and `temperature`), so the
+  reserved max_tokens bounds the output (billing D5; the public demo clamps it).
+- The status probe lists one model (`models.list`) instead of generating, so it
+  costs no generation quota.
 
 **OpenAI:**
 - Most permissive SDK; closest to the gateway's internal message format.

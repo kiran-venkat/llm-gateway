@@ -57,6 +57,62 @@ describe('GeminiAdapter (unit)', () => {
 
   // ── complete() ────────────────────────────────────────────────────────────
 
+  describe('generationConfig', () => {
+    beforeEach(() => mockGetGenerativeModel.mockClear());
+
+    it('sends max_tokens as maxOutputTokens and temperature (complete)', async () => {
+      mockGenerateContent.mockResolvedValue(makeResponse());
+      await adapter.complete(
+        {
+          model: 'gemini-3.5-flash-lite',
+          messages: [{ role: 'user', content: 'hi' }],
+          maxTokens: 512,
+          temperature: 0.2,
+          tenantId: 't',
+        },
+        FAKE_KEY,
+      );
+      expect(mockGetGenerativeModel).toHaveBeenCalledWith({
+        model: 'gemini-3.5-flash-lite',
+        generationConfig: { maxOutputTokens: 512, temperature: 0.2 },
+      });
+    });
+
+    it('sends maxOutputTokens on the stream path too', async () => {
+      mockGenerateContentStream.mockResolvedValue({
+        stream: (async function* () {
+          yield {
+            candidates: [{ content: { parts: [{ text: 'x' }] } }],
+          };
+        })(),
+        response: Promise.resolve({}),
+      });
+      const chunks = [];
+      for await (const c of adapter.completeStream(
+        {
+          model: 'gemini-3.5-flash-lite',
+          messages: [{ role: 'user', content: 'hi' }],
+          maxTokens: 64,
+          tenantId: 't',
+        },
+        FAKE_KEY,
+      )) {
+        chunks.push(c);
+      }
+      expect(chunks.length).toBeGreaterThan(0);
+      expect(mockGetGenerativeModel).toHaveBeenCalledWith({
+        model: 'gemini-3.5-flash-lite',
+        generationConfig: { maxOutputTokens: 64 },
+      });
+    });
+
+    it('omits generationConfig when neither is set', () => {
+      expect(
+        adapter.modelParams({ model: 'gemini-x', messages: [], tenantId: 't' }),
+      ).toEqual({ model: 'gemini-x' });
+    });
+  });
+
   describe('complete()', () => {
     it("maps 'assistant' role → 'model' in request to Gemini", async () => {
       let capturedContents: unknown;

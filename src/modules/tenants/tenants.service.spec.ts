@@ -21,6 +21,7 @@ function makeTenant(overrides: Partial<Tenant> = {}): Tenant {
     plan: 'free',
     monthlyBudgetUsd: null,
     isActive: true,
+    isDemo: false,
     createdAt: new Date(),
     updatedAt: new Date(),
     ...overrides,

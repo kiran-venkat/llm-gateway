@@ -66,4 +66,62 @@ export const configValidationSchema = Joi.object({
           'MOCK_PROVIDER_ENABLED must not be true when NODE_ENV=production',
       }),
     }),
+
+  // Browser origins allowed by CORS, comma-separated (the dashboard's URL).
+  CORS_ORIGIN: Joi.string().default('http://localhost:5173'),
+
+  // Reverse proxies in front of the app (Express `trust proxy`), so req.ip is
+  // the client's address. 0 = trust none (local). Only used for the demo caps.
+  TRUST_PROXY_HOPS: Joi.number().integer().min(0).max(10).default(0),
+
+  // ── Public demo (src/modules/demo). Off by default: the endpoint is a 404. ──
+  DEMO_MODE: Joi.boolean().default(false),
+  // Kill switch for new sessions (existing demo keys keep working until expiry).
+  DEMO_SESSIONS_ENABLED: Joi.boolean().default(true),
+  // Provider for demo tenants. `mock` exists for tests and is refused in production.
+  DEMO_PROVIDER: Joi.string()
+    .valid('gemini', 'mock')
+    .default('gemini')
+    .when('NODE_ENV', {
+      is: 'production',
+      then: Joi.string().invalid('mock').messages({
+        'any.invalid':
+          'DEMO_PROVIDER must not be mock when NODE_ENV=production',
+      }),
+    }),
+  // The platform's Gemini key, stored encrypted per demo tenant like any key.
+  DEMO_GEMINI_API_KEY: Joi.string().when('DEMO_MODE', {
+    is: true,
+    then: Joi.when('DEMO_PROVIDER', {
+      is: 'gemini',
+      then: Joi.required(),
+    }),
+  }),
+  TURNSTILE_SECRET_KEY: Joi.string().when('DEMO_MODE', {
+    is: true,
+    then: Joi.required(),
+  }),
+  // Salt for the stored SHA-256 of visitor IPs (the IP itself is never stored).
+  DEMO_IP_SALT: Joi.string()
+    .min(16)
+    .when('DEMO_MODE', { is: true, then: Joi.required() }),
+  // Comma-separated models a demo tenant may call.
+  DEMO_ALLOWED_MODELS: Joi.string().default('gemini-3.5-flash-lite'),
+  DEMO_RPM: Joi.number().integer().min(1).default(5),
+  DEMO_TPM: Joi.number().integer().min(1).default(20_000),
+  DEMO_MAX_TOKENS: Joi.number().integer().min(1).max(8192).default(512),
+  // Credits granted to each demo tenant, a decimal string like USD_PER_CREDIT.
+  DEMO_CREDIT_GRANT: Joi.string()
+    .pattern(/^\d+(\.\d{1,6})?$/)
+    .pattern(/[1-9]/, { name: 'non-zero' })
+    .default('10')
+    .messages({
+      'string.pattern.base':
+        'DEMO_CREDIT_GRANT must be a plain decimal such as 10',
+      'string.pattern.name': 'DEMO_CREDIT_GRANT must be greater than 0',
+    }),
+  DEMO_KEY_TTL_MINUTES: Joi.number().integer().min(1).max(1440).default(30),
+  DEMO_SESSIONS_PER_IP_PER_DAY: Joi.number().integer().min(0).default(3),
+  DEMO_SESSIONS_PER_DAY: Joi.number().integer().min(0).default(100),
+  DEMO_RETENTION_HOURS: Joi.number().integer().min(1).default(24),
 });

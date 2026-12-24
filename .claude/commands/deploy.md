@@ -1,111 +1,43 @@
 # Command: deploy
 
-Deploy backend or dashboard changes to production (AWS Elastic Beanstalk / S3).
+The public demo runs on free tiers (API on Render, Redis on Render Key Value,
+Postgres on Neon, dashboard on Vercel). The full guide, with every
+environment variable, is [`docs/deploy.md`](../../docs/deploy.md). The old AWS
+deployment (Elastic Beanstalk, RDS, ElastiCache, S3) is retired and its
+account deleted.
 
 ## Pre-flight checklist
 
-Before deploying:
-- [ ] All tests pass locally: `npm run lint && npm run build && npm test`
-- [ ] You are on `main` branch with `dev` merged in
-- [ ] No pending DB migrations that could break the running instance during deploy
-- [ ] Check current production health: `curl http://llm-gateway-prod.eba-cd8vjbc9.ap-south-1.elasticbeanstalk.com/health`
+- [ ] `npx tsc --noEmit && npm run lint:ci && npm test -- --ci`
+- [ ] `npm run test:int` against local Postgres/Redis
+- [ ] `cd dashboard && npm run build`
+- [ ] Migrations are additive (the container applies them before the new code starts)
 
-## Deploy backend (API)
+## Deploy
 
-```bash
-# Merge dev into main
-git checkout main && git merge dev
+- **API:** merge to `main`. Render builds the Dockerfile and deploys
+  (`render.yaml`, `autoDeployTrigger: commit`). The container runs
+  `prisma migrate deploy`, then the server (`scripts/start-prod.sh`).
+- **Dashboard:** Vercel builds `dashboard/` on push to `main`.
 
-# Push to trigger EB deploy
-git push origin main
-
-# Deploy to Elastic Beanstalk
-eb deploy llm-gateway-prod
-
-# Monitor deploy progress
-eb status llm-gateway-prod
-
-# Check logs if something looks wrong
-eb logs --all
-```
-
-**Zero-downtime note:** The EB environment is a single t3.micro with no load balancer.
-There is a brief window (~30s) during container restart where the API is unavailable.
-Schedule deploys during low-traffic periods.
-
-## Run DB migrations in production
-
-Migrations must be run **before** deploying code that depends on them (additive) or
-**after** deploying code that removes deprecated columns (subtractive).
+## Migrations by hand (rarely needed)
 
 ```bash
-DATABASE_URL=postgresql://gateway:GatewayProd2026Secure@llm-gateway-db.c9yy6u48ofas.ap-south-1.rds.amazonaws.com:5432/llmgateway \
-  npx prisma migrate deploy
+DATABASE_URL='<neon connection string>' npx prisma migrate deploy
 ```
 
-Your local IP must be allowed on port 5432 in security group `sg-0a68ef2d0064bc41f`.
-Current allowed IP: 49.206.98.145 (update if your IP has changed).
-
-## Deploy dashboard (S3 static site)
-
-```bash
-cd dashboard
-
-# Build with production API URL
-VITE_API_URL=http://llm-gateway-prod.eba-cd8vjbc9.ap-south-1.elasticbeanstalk.com \
-  npm run build
-
-# Sync to S3 (overwrites existing files, does not delete removed files)
-aws s3 sync dist/ s3://llm-gateway-dashboard-937083180480
-
-# To also delete files removed from dist/:
-aws s3 sync dist/ s3://llm-gateway-dashboard-937083180480 --delete
-```
-
-Dashboard is available at:
-http://llm-gateway-dashboard-937083180480.s3-website.ap-south-1.amazonaws.com
-
-## SSH into the EC2 instance
-
-```bash
-eb ssh llm-gateway-prod
-```
-
-Once inside:
-```bash
-docker ps                              # see running container
-docker logs <container-id> --tail 100  # recent logs
-```
+Never paste connection strings or secrets into the repo or a commit.
 
 ## Post-deploy verification
 
 ```bash
-# Health check
-curl http://llm-gateway-prod.eba-cd8vjbc9.ap-south-1.elasticbeanstalk.com/health
-
-# Readiness check
-curl http://llm-gateway-prod.eba-cd8vjbc9.ap-south-1.elasticbeanstalk.com/health/ready
-
-# Quick API smoke test (replace with production key)
-curl -X POST \
-  http://llm-gateway-prod.eba-cd8vjbc9.ap-south-1.elasticbeanstalk.com/v1/chat/completions \
-  -H "Authorization: Bearer lgk_cc2fd1f97791fe77a4fb4c1a59cd54c130f6ddfb7c8fb650adf52cfde4ad1616" \
-  -H "Content-Type: application/json" \
-  -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"ping"}]}'
+curl https://<render-url>/health        # may take ~1 min if the service was asleep
+curl https://<render-url>/health/ready
 ```
+
+Then open the dashboard and run one demo session.
 
 ## Rollback
 
-EB keeps the previous application version. To roll back:
-
-```bash
-eb deploy --version <previous-version-label>
-```
-
-List available versions:
-```bash
-aws elasticbeanstalk describe-application-versions \
-  --application-name llm-gateway \
-  --query 'ApplicationVersions[*].[VersionLabel,DateCreated]' \
-  --output table
-```
+Render dashboard → the service → Events → pick the previous deploy →
+"Rollback". Migrations are not rolled back, which is why they must be additive.

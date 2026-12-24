@@ -22,6 +22,7 @@ import { Request, Response } from 'express';
 import { randomUUID } from 'crypto';
 import { AuthGuard } from '../../common/guards/auth.guard';
 import { RateLimitGuard } from '../../common/guards/rate-limit.guard';
+import { DemoLimitsGuard } from '../demo/demo-limits.guard';
 import { TenantContext } from '../../common/decorators/tenant-context.decorator';
 import { AuthContext } from '../../common/interfaces/auth-context.interface';
 import { RateLimitResult } from '../../common/interfaces/rate-limit-result.interface';
@@ -84,7 +85,8 @@ function applyRateLimitHeaders(
 @ApiTags('Gateway')
 @ApiBearerAuth('api-key')
 @Controller('v1/chat/completions')
-@UseGuards(AuthGuard, RateLimitGuard)
+// DemoLimitsGuard: model allowlist + max_tokens cap for demo tenants only.
+@UseGuards(AuthGuard, DemoLimitsGuard, RateLimitGuard)
 @UseInterceptors(CacheInterceptor)
 export class GatewayController {
   private readonly logger = new Logger(GatewayController.name);

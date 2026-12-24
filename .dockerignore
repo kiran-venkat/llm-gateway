@@ -1,0 +1,12 @@
+# Keep the build context small and never copy host binaries or secrets.
+node_modules
+dist
+coverage
+.git
+.env
+.env.*
+!.env.example
+dashboard
+voice-agent
+spikes
+*.log

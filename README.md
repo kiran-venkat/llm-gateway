@@ -2,9 +2,17 @@
 
 A production-grade API gateway that sits between your applications and LLM providers — OpenAI, Anthropic, and Gemini. It provides a single OpenAI-compatible endpoint with auth, tenant isolation, sliding-window rate limiting, exact-match response caching, cost tracking, and a React dashboard, all without the vendor lock-in of managed solutions like LiteLLM Cloud, Portkey, or Helicone. You own the infrastructure, the data, and the routing logic.
 
+## Live demo
+
+Link: TBD
+
+Free hosting: the API sleeps when idle; the first request takes about a minute.
+
+"Try the live demo" gives you your own throwaway tenant (after a Cloudflare bot check): a 30-minute API key, 10 prepaid credits and Gemini's free tier as the model, at 5 requests a minute and at most 512 output tokens per request. Watch the credits drain; when the wallet is empty the gateway refuses the call with 402 before it reaches the model. Demo tenants are deleted after 24 hours. The demo runs on Gemini's free tier, so don't enter personal details.
+
 ## Deployment
 
-The gateway was previously deployed on AWS (Elastic Beanstalk on Docker, RDS PostgreSQL 16, ElastiCache Redis 7, S3 for the dashboard). That deployment has been retired; everything now runs locally. See "Billing dev environment" below for a reproducible local setup with the offline mock provider.
+The gateway was previously deployed on AWS (Elastic Beanstalk on Docker, RDS PostgreSQL 16, ElastiCache Redis 7, S3 for the dashboard). That deployment has been retired and its account deleted. The public demo now runs on free tiers: the API on Render (Docker), Redis on Render Key Value, Postgres on Neon and the dashboard on Vercel; see [docs/deploy.md](docs/deploy.md). For local work, see "Billing dev environment" below for a reproducible setup with the offline mock provider.
 
 ## Architecture
 

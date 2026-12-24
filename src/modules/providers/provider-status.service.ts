@@ -4,12 +4,13 @@ import { Redis } from 'ioredis';
 import { ProviderConfig } from '@prisma/client';
 import Anthropic from '@anthropic-ai/sdk';
 import OpenAI from 'openai';
-import { GoogleGenerativeAI } from '@google/generative-ai';
 import { ProviderConfigsRepository } from './provider-configs.repository';
 import { AppConfigService } from '../../config/config.service';
 import { decrypt } from '../../common/utils/encryption.util';
 
 const PROBE_TIMEOUT_MS = 5_000;
+export const GEMINI_MODELS_URL =
+  'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1';
 const CACHE_TTL_S = 30;
 const DEGRADED_THRESHOLD_MS = 3_000;
 
@@ -153,9 +154,18 @@ export class ProviderStatusService {
     });
   }
 
+  /**
+   * Lists one model instead of generating: it checks the key and the API
+   * without spending generation quota (the public demo runs on the free
+   * tier) and does not depend on a model that may be retired.
+   */
   public async probeGemini(apiKey: string): Promise<void> {
-    const genai = new GoogleGenerativeAI(apiKey);
-    const model = genai.getGenerativeModel({ model: 'gemini-1.5-flash' });
-    await model.generateContent('ok');
+    const res = await fetch(GEMINI_MODELS_URL, {
+      headers: { 'x-goog-api-key': apiKey },
+      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+    });
+    if (!res.ok) {
+      throw new Error(`Gemini models.list returned HTTP ${res.status}`);
+    }
   }
 }

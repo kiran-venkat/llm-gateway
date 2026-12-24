@@ -14,6 +14,9 @@ model Tenant {
   plan             String   @default("free") @db.VarChar(50)
   monthlyBudgetUsd Decimal? @db.Decimal(10, 4)
   isActive         Boolean  @default(true)
+  /// Public demo tenant (POST /api/v1/demo/session). Set at insert, immutable
+  /// (trigger); only demo tenants can be purged (demo_purge_tenant()).
+  isDemo           Boolean  @default(false)
   createdAt        DateTime @default(now()) @db.Timestamptz()
   updatedAt        DateTime @updatedAt @db.Timestamptz()
 
@@ -32,6 +35,7 @@ model Tenant {
   ledgerAccounts  LedgerAccount[]
   journalEntries  JournalEntry[]
 
+  @@index([isDemo, createdAt])
   @@map("tenants")
 }
 
@@ -474,4 +478,21 @@ model Reservation {
   @@index([rateCardVersionId])
   @@index([reserveEntryId])
   @@map("reservations")
+}
+
+// ─── Public demo ─────────────────────────────────────────────────────────────
+
+/// One row per demo session handed out; drives the per-IP and global daily
+/// caps. Stores a salted SHA-256 of the client IP, never the IP itself.
+/// tenant_id is not a foreign key: the row outlives the purged tenant until
+/// the cleanup job drops it.
+model DemoSession {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId  String?  @map("tenant_id") @db.Uuid
+  ipHash    String   @map("ip_hash") @db.Char(64)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz()
+
+  @@index([createdAt])
+  @@index([ipHash, createdAt])
+  @@map("demo_sessions")
 }

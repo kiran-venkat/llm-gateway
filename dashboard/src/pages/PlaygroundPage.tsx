@@ -11,24 +11,42 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import axios from 'axios'
 import {
   getStoredApiKey,
   streamCompletion,
   completeChat,
   getRequests,
+  requestWalletRefresh,
   type RequestEntry,
 } from '@/lib/api-client'
+import { ApiError, gatewayErrorMessage, getStoredDemoSession } from '@/lib/demo'
 import { VoiceMode } from '@/components/VoiceMode'
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
-const MODELS = [
+const MODELS: readonly string[] = [
   'claude-haiku-4-5-20251001',
   'gpt-4o-mini',
   'gemini-1.5-flash',
   'gpt-4o',
   'claude-3-5-sonnet-20241022',
-] as const
+]
+
+/** The Voice tab needs the local voice agent API, so it is off in deployed builds. */
+const VOICE_ENABLED = import.meta.env.DEV || import.meta.env.VITE_ENABLE_VOICE === 'true'
+
+/** Turn a failed request into a message a demo visitor can act on. */
+function describeError(err: unknown): string {
+  if (err instanceof ApiError) return gatewayErrorMessage(err.status, err.code, err.message)
+  if (axios.isAxiosError(err) && err.response) {
+    const body = err.response.data as { error?: unknown; code?: unknown; message?: unknown } | undefined
+    const code = typeof body?.error === 'string' ? body.error : typeof body?.code === 'string' ? body.code : undefined
+    const message = typeof body?.message === 'string' ? body.message : err.message
+    return gatewayErrorMessage(err.response.status, code, message)
+  }
+  return err instanceof Error ? err.message : 'Request failed'
+}
 
 /** Gateway response headers to display in the metadata panel, in order */
 const HEADER_ROWS: { key: string; label: string }[] = [
@@ -40,6 +58,8 @@ const HEADER_ROWS: { key: string; label: string }[] = [
   { key: 'x-latency-ms', label: 'Latency-Ms' },
   { key: 'x-cost-usd', label: 'Cost-Usd' },
   { key: 'x-ratelimit-remaining-rpm', label: 'RPM-Remaining' },
+  { key: 'x-credits-reserved', label: 'Credits-Reserved' },
+  { key: 'x-credits-available', label: 'Credits-Available' },
 ]
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -223,14 +243,19 @@ function MetadataPanel({
 // ─── Main page ────────────────────────────────────────────────────────────────
 
 export default function PlaygroundPage() {
+  // A demo session may call only its own models, up to its max_tokens cap.
+  const [demo] = useState(getStoredDemoSession)
+  const models = demo ? demo.limits.models : MODELS
+  const defaultMaxTokens = demo ? Math.min(1024, demo.limits.maxTokens) : 1024
+
   const [mode, setMode] = useState<'text' | 'voice'>('text')
   const [history, setHistory] = useState<Message[]>([])
   const [input, setInput] = useState('')
-  const [model, setModel] = useState<string>(MODELS[0])
+  const [model, setModel] = useState<string>(models[0] ?? MODELS[0])
   const [systemPrompt, setSystemPrompt] = useState('')
   const [showSystem, setShowSystem] = useState(false)
   const [temperature, setTemperature] = useState(0.7)
-  const [maxTokens, setMaxTokens] = useState(1024)
+  const [maxTokens, setMaxTokens] = useState(defaultMaxTokens)
   const [useStream, setUseStream] = useState(true)
 
   // In-progress streaming state — separate from `history` so the live bubble
@@ -321,9 +346,10 @@ export default function PlaygroundPage() {
           })
       }, 2500)
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Request failed')
+      setError(describeError(err))
     } finally {
       setIsStreaming(false)
+      requestWalletRefresh()
     }
   }, [input, isStreaming, history, systemPrompt, useStream, model, temperature, maxTokens])
 
@@ -346,6 +372,7 @@ export default function PlaygroundPage() {
   return (
     <div className="flex flex-col h-full bg-slate-950 text-slate-100">
       {/* Mode toggle */}
+      {VOICE_ENABLED && (
       <div className="shrink-0 flex items-center gap-1 px-4 py-2 border-b border-slate-800">
         <span className="text-xs text-slate-500 mr-2">Mode</span>
         <button
@@ -366,8 +393,9 @@ export default function PlaygroundPage() {
           Voice
         </button>
       </div>
+      )}
 
-      {mode === 'voice' ? <VoiceMode /> : (
+      {VOICE_ENABLED && mode === 'voice' ? <VoiceMode /> : (
       <div className="flex flex-1 min-h-0">
       {/* ── LEFT PANEL ──────────────────────────────────────────────────── */}
       <div className="flex flex-col flex-1 min-w-0">
@@ -380,7 +408,7 @@ export default function PlaygroundPage() {
                 <SelectValue />
               </SelectTrigger>
               <SelectContent className="bg-slate-900 border-slate-700 text-slate-100">
-                {MODELS.map((m) => (
+                {models.map((m) => (
                   <SelectItem
                     key={m}
                     value={m}
@@ -411,7 +439,7 @@ export default function PlaygroundPage() {
             <Input
               type="number"
               value={maxTokens}
-              onChange={(e) => setMaxTokens(parseInt(e.target.value) || 1024)}
+              onChange={(e) => setMaxTokens(parseInt(e.target.value) || defaultMaxTokens)}
               className="w-24 h-8 bg-slate-900 border-slate-700 text-slate-100 text-xs"
             />
           </div>

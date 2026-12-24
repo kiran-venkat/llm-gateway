@@ -5,7 +5,7 @@ import { hashApiKey } from '../utils/hash.util';
 import { ApiKeysRepository } from '../../modules/api-keys/api-keys.repository';
 import { TenantsService } from '../../modules/tenants/tenants.service';
 import { AuthContext } from '../interfaces/auth-context.interface';
-import { AuthGuard } from './auth.guard';
+import { AuthGuard, authCacheTtlSeconds } from './auth.guard';
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -39,6 +39,7 @@ function makeTenant(overrides: Partial<Tenant> = {}): Tenant {
     plan: 'pro',
     monthlyBudgetUsd: null,
     isActive: true,
+    isDemo: false,
     createdAt: new Date(),
     updatedAt: new Date(),
     ...overrides,
@@ -273,6 +274,94 @@ describe('AuthGuard', () => {
       repo.update.mockResolvedValue(makeApiKey());
       const ctx = makeContext({ authorization: `Bearer ${RAW_KEY}` });
       await expect(guard.canActivate(ctx)).resolves.toBe(true);
+    });
+
+    it('caches an expiring key only until it expires', async () => {
+      const expiresAt = new Date(Date.now() + 90_000);
+      repo.findByKeyHash.mockResolvedValue(makeApiKey({ expiresAt }));
+      tenantsService.findById.mockResolvedValue(makeTenant());
+      repo.update.mockResolvedValue(makeApiKey());
+      await guard.canActivate(
+        makeContext({ authorization: `Bearer ${RAW_KEY}` }),
+      );
+
+      const ttl = await redis.ttl(`auth:hash:${KEY_HASH}`);
+      expect(ttl).toBeGreaterThan(0);
+      expect(ttl).toBeLessThanOrEqual(90);
+      const parsed = JSON.parse(
+        (await redis.get(`auth:hash:${KEY_HASH}`))!,
+      ) as AuthContext;
+      expect(parsed.keyExpiresAt).toBe(expiresAt.toISOString());
+    });
+
+    it('rejects a cached context whose key has expired and drops it', async () => {
+      await redis.set(
+        `auth:hash:${KEY_HASH}`,
+        JSON.stringify({
+          tenantId: TENANT_ID,
+          apiKeyId: KEY_ID,
+          plan: 'pro',
+          keyExpiresAt: new Date(Date.now() - 1_000).toISOString(),
+        }),
+        'EX',
+        300,
+      );
+      await expect(
+        guard.canActivate(makeContext({ authorization: `Bearer ${RAW_KEY}` })),
+      ).rejects.toThrow('API key has expired');
+      expect(await redis.get(`auth:hash:${KEY_HASH}`)).toBeNull();
+      expect(repo.findByKeyHash).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('authCacheTtlSeconds', () => {
+    const now = Date.parse('2026-12-24T00:00:00Z');
+
+    it('is the default TTL for keys without expiry', () => {
+      expect(authCacheTtlSeconds(null, now)).toBe(300);
+    });
+
+    it('is capped by the time left on the key', () => {
+      expect(authCacheTtlSeconds(new Date(now + 42_500), now)).toBe(42);
+      expect(authCacheTtlSeconds(new Date(now + 3_600_000), now)).toBe(300);
+    });
+
+    it('is at least 1 second', () => {
+      expect(authCacheTtlSeconds(new Date(now + 200), now)).toBe(1);
+    });
+  });
+
+  describe('demo tenant', () => {
+    it('marks the AuthContext of a demo tenant with isDemo', async () => {
+      repo.findByKeyHash.mockResolvedValue(makeApiKey());
+      tenantsService.findById.mockResolvedValue(makeTenant({ isDemo: true }));
+      repo.update.mockResolvedValue(makeApiKey());
+      const req = {
+        headers: { authorization: `Bearer ${RAW_KEY}` },
+        tenant: undefined as AuthContext | undefined,
+      };
+      await guard.canActivate({
+        switchToHttp: () => ({ getRequest: () => req }),
+      } as unknown as ExecutionContext);
+      expect(req.tenant?.isDemo).toBe(true);
+    });
+
+    it('leaves isDemo off for a normal tenant', async () => {
+      repo.findByKeyHash.mockResolvedValue(makeApiKey());
+      tenantsService.findById.mockResolvedValue(makeTenant());
+      repo.update.mockResolvedValue(makeApiKey());
+      const req = {
+        headers: { authorization: `Bearer ${RAW_KEY}` },
+        tenant: undefined as AuthContext | undefined,
+      };
+      await guard.canActivate({
+        switchToHttp: () => ({ getRequest: () => req }),
+      } as unknown as ExecutionContext);
+      expect(req.tenant).toEqual({
+        tenantId: TENANT_ID,
+        apiKeyId: KEY_ID,
+        plan: 'pro',
+      });
     });
   });
 

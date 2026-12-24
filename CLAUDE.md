@@ -712,6 +712,25 @@ one method per check, returning violating rows under stable check codes
 reservation to Redis, and do not copy the invariant SQL into tests: call
 the service.
 
+### Demo tenants are the only purgeable tenants; purge is one SQL function
+
+Date: Public demo
+Reason: The public demo (`src/modules/demo`, `DEMO_MODE`) creates a throwaway
+tenant per visitor and must delete it after `DEMO_RETENTION_HOURS`, but the
+billing tables are append-only (D14). `tenants."isDemo"` is set at insert and
+immutable (trigger). `demo_purge_tenant(id)` deletes the tenant and every row
+it owns in one statement; the append-only / no-delete triggers allow a DELETE
+only when the transaction-local setting `llmgw.demo_purge_tenant` names that
+tenant AND it is a demo tenant, so real tenants keep full append-only
+guarantees even against a forged setting. Removing a whole tenant leaves the
+per-entry/account/tenant invariants nothing to disagree with. A new table that
+references `tenants` must be added to `demo_purge_tenant()` (the demo
+integration test fails until it is). Demo caps live in Postgres
+(`demo_sessions`, salted IP hashes), not Redis (free Redis may be wiped).
+`DemoLimitsGuard` (after AuthGuard, before RateLimitGuard) enforces the model
+allowlist and clamps max_tokens; the Gemini adapter sends max_tokens as
+`maxOutputTokens`, so the clamp bounds output as well as the reservation.
+
 ## Current Phase
 
 V1 COMPLETE (T01–T56). V2 IN PROGRESS.
@@ -738,4 +757,4 @@ Sprint S5: PLANNED (T82–T86) — Semantic cache
 
 ## Deployment
 
-The AWS deployment (Elastic Beanstalk, RDS, ElastiCache, S3) was retired in December 2026 and its account deleted. Everything runs locally; see README.md. There is no deploy workflow.
+The AWS deployment (Elastic Beanstalk, RDS, ElastiCache, S3) was retired in December 2026 and its account deleted. The public demo runs on free tiers: API on Render (Docker, `render.yaml`, auto-deploys from main), Redis on Render Key Value, Postgres on Neon, dashboard on Vercel. See docs/deploy.md. There is no deploy workflow in GitHub Actions; the container runs `prisma migrate deploy` at start (`scripts/start-prod.sh`).

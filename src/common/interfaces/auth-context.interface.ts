@@ -10,6 +10,10 @@ export interface AuthContext {
   tenantId: string;
   apiKeyId: string;
   plan: string;
+  /** Present (true) only for public demo tenants (DemoLimitsGuard). */
+  isDemo?: true;
+  /** The key's expires_at (ISO), present only for expiring keys. Checked on auth-cache hits. */
+  keyExpiresAt?: string;
 }
 
 // Augment Express's Request so that req.tenant is typed and known to TypeScript.
