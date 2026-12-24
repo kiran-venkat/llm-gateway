@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useCallback } from 'react'
 import {
   TerminalSquare,
   BarChart2,
@@ -14,6 +14,18 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { cn } from '@/lib/utils'
 import { getStoredApiKey, setStoredApiKey, clearStoredApiKey } from '@/lib/api-client'
+import {
+  clearStoredDemoSession,
+  createDemoSession,
+  demoSessionErrorMessage,
+  getStoredDemoSession,
+  setStoredDemoSession,
+  type DemoSession,
+} from '@/lib/demo'
+import { TurnstileWidget } from '@/components/TurnstileWidget'
+import { WakingScreen } from '@/components/WakingScreen'
+import { useServerAwake } from '@/lib/use-server-awake'
+import { DemoBanner } from '@/components/DemoBanner'
 import PlaygroundPage from '@/pages/PlaygroundPage'
 import UsagePage from '@/pages/UsagePage'
 import RequestLogPage from '@/pages/RequestLogPage'
@@ -34,7 +46,66 @@ const NAV: { id: Page; label: string; Icon: React.ElementType }[] = [
   { id: 'settings', label: 'Settings', Icon: Settings },
 ]
 
-function ApiKeyModal({ onSave }: { onSave: (key: string) => void }) {
+const TURNSTILE_SITE_KEY = import.meta.env.VITE_TURNSTILE_SITE_KEY
+
+/**
+ * "Try the live demo": Turnstile → POST /api/v1/demo/session → a fresh demo
+ * tenant with a short-lived key and a small prepaid credit grant.
+ */
+function TryDemo({ siteKey, onSession }: { siteKey: string; onSession: (key: string, s: DemoSession) => void }) {
+  const [token, setToken] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [resetKey, setResetKey] = useState(0)
+
+  async function start() {
+    if (!token) return
+    setBusy(true)
+    setError(null)
+    try {
+      const { apiKey, session } = await createDemoSession(token)
+      onSession(apiKey, session)
+    } catch (err) {
+      setError(demoSessionErrorMessage(err))
+      // Turnstile tokens are single-use: get a fresh challenge.
+      setToken(null)
+      setResetKey((k) => k + 1)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="space-y-3">
+      <div>
+        <h2 className="text-lg font-semibold">Try the live demo</h2>
+        <p className="text-sm text-muted-foreground mt-1">
+          You get your own throwaway tenant: a 30-minute key, a few credits on a prepaid wallet and a Gemini
+          model. Watch the credits drain; when they run out the gateway answers 402.
+        </p>
+      </div>
+      <TurnstileWidget
+        siteKey={siteKey}
+        resetKey={resetKey}
+        onToken={setToken}
+        onExpire={() => setToken(null)}
+        onError={setError}
+      />
+      <Button type="button" className="w-full" disabled={!token || busy} onClick={start}>
+        {busy ? 'Creating your demo tenant…' : 'Start demo session'}
+      </Button>
+      {error && <p className="text-sm text-red-600 dark:text-red-400">{error}</p>}
+    </div>
+  )
+}
+
+function ApiKeyModal({
+  onSave,
+  onDemo,
+}: {
+  onSave: (key: string) => void
+  onDemo: (key: string, session: DemoSession) => void
+}) {
   const [value, setValue] = useState('')
 
   function handleSubmit(e: React.FormEvent) {
@@ -44,33 +115,45 @@ function ApiKeyModal({ onSave }: { onSave: (key: string) => void }) {
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
-      <div className="bg-card border rounded-lg shadow-lg p-8 w-full max-w-sm space-y-4">
-        <div>
-          <h2 className="text-lg font-semibold">Enter your API key</h2>
-          <p className="text-sm text-muted-foreground mt-1">
-            Your key is stored in localStorage and sent as{' '}
-            <code className="text-xs font-mono bg-muted px-1 rounded">
-              Authorization: Bearer …
-            </code>
-          </p>
-        </div>
-        <form onSubmit={handleSubmit} className="space-y-3">
-          <div className="space-y-1">
-            <Label htmlFor="api-key">API Key</Label>
-            <Input
-              id="api-key"
-              type="password"
-              placeholder="lgk_…"
-              value={value}
-              onChange={(e) => setValue(e.target.value)}
-              autoFocus
-            />
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 overflow-y-auto py-6">
+      <div className="bg-card border rounded-lg shadow-lg p-8 w-full max-w-sm space-y-6">
+        {TURNSTILE_SITE_KEY && (
+          <>
+            <TryDemo siteKey={TURNSTILE_SITE_KEY} onSession={onDemo} />
+            <div className="flex items-center gap-3 text-xs text-muted-foreground">
+              <span className="h-px flex-1 bg-border" />
+              or use your own key
+              <span className="h-px flex-1 bg-border" />
+            </div>
+          </>
+        )}
+        <div className="space-y-4">
+          <div>
+            <h2 className="text-lg font-semibold">Enter your API key</h2>
+            <p className="text-sm text-muted-foreground mt-1">
+              Your key is stored in localStorage and sent as{' '}
+              <code className="text-xs font-mono bg-muted px-1 rounded">
+                Authorization: Bearer …
+              </code>
+            </p>
           </div>
-          <Button type="submit" className="w-full" disabled={!value.trim()}>
-            Save &amp; continue
-          </Button>
-        </form>
+          <form onSubmit={handleSubmit} className="space-y-3">
+            <div className="space-y-1">
+              <Label htmlFor="api-key">API Key</Label>
+              <Input
+                id="api-key"
+                type="password"
+                placeholder="lgk_…"
+                value={value}
+                onChange={(e) => setValue(e.target.value)}
+                autoFocus={!TURNSTILE_SITE_KEY}
+              />
+            </div>
+            <Button type="submit" variant={TURNSTILE_SITE_KEY ? 'outline' : 'default'} className="w-full" disabled={!value.trim()}>
+              Save &amp; continue
+            </Button>
+          </form>
+        </div>
       </div>
     </div>
   )
@@ -134,28 +217,45 @@ const PAGE_COMPONENTS: Record<Page, React.ComponentType> = {
 }
 
 export default function App() {
+  const wake = useServerAwake()
   const [apiKey, setApiKey] = useState<string | null>(getStoredApiKey)
+  const [demoSession, setDemoSession] = useState<DemoSession | null>(getStoredDemoSession)
   const [activePage, setActivePage] = useState<Page>('playground')
 
-  // Listen for 401 events fired by the axios interceptor
-  useEffect(() => {
-    const handler = () => setApiKey(null)
-    window.addEventListener('lgk:unauthorized', handler)
-    return () => window.removeEventListener('lgk:unauthorized', handler)
+  const handleLogout = useCallback(() => {
+    clearStoredApiKey()
+    clearStoredDemoSession()
+    setApiKey(null)
+    setDemoSession(null)
   }, [])
 
+  // Listen for 401 events fired by the API client (revoked or expired key)
+  useEffect(() => {
+    window.addEventListener('lgk:unauthorized', handleLogout)
+    return () => window.removeEventListener('lgk:unauthorized', handleLogout)
+  }, [handleLogout])
+
   function handleSaveKey(key: string) {
+    clearStoredDemoSession()
+    setDemoSession(null)
     setStoredApiKey(key)
     setApiKey(key)
   }
 
-  function handleLogout() {
-    clearStoredApiKey()
-    setApiKey(null)
+  function handleDemoSession(key: string, session: DemoSession) {
+    setStoredApiKey(key)
+    setStoredDemoSession(session)
+    setDemoSession(session)
+    setApiKey(key)
+    setActivePage('playground')
+  }
+
+  if (wake.state !== 'awake') {
+    return <WakingScreen state={wake.state} elapsedS={wake.elapsedS} onRetry={wake.retry} />
   }
 
   if (!apiKey) {
-    return <ApiKeyModal onSave={handleSaveKey} />
+    return <ApiKeyModal onSave={handleSaveKey} onDemo={handleDemoSession} />
   }
 
   const PageComponent = PAGE_COMPONENTS[activePage]
@@ -163,6 +263,7 @@ export default function App() {
   return (
     <div className="flex flex-col h-screen">
       <TopBar active={activePage} onNavigate={setActivePage} onLogout={handleLogout} />
+      {demoSession && <DemoBanner session={demoSession} onExpired={handleLogout} />}
       <main className="flex-1 min-h-0 overflow-auto">
         <PageComponent />
       </main>

@@ -1,4 +1,5 @@
 import axios from 'axios'
+import { apiErrorFrom } from '@/lib/demo'
 
 const API_KEY_STORAGE = 'lgk_api_key'
 const apiUrl = import.meta.env.VITE_API_URL as string
@@ -211,6 +212,26 @@ export const deleteProvider = (id: string) =>
 export const getProviderStatus = () =>
   api.get<ProviderStatusResponse>('/api/v1/providers/status')
 
+// ---------- billing ----------
+
+// Actual shape from GET /api/v1/billing/wallet (credits as decimal strings)
+export interface Wallet {
+  mode: 'prepaid' | 'postpaid'
+  available: string
+  reserved: string
+  min_balance: string | null
+  spendable: string
+  currency: 'credits'
+  usd_per_credit: string
+}
+
+export const getWallet = () => api.get<Wallet>('/api/v1/billing/wallet')
+
+/** Ask the demo banner to re-read the wallet (after a request settles). */
+export function requestWalletRefresh(): void {
+  window.dispatchEvent(new Event('lgk:wallet-refresh'))
+}
+
 // ---------- non-streaming completion ----------
 
 export const completeChat = (body: object) =>
@@ -241,8 +262,11 @@ export async function streamCompletion(
   })
 
   if (!res.ok) {
-    const text = await res.text()
-    throw new Error(`HTTP ${res.status}: ${text}`)
+    if (res.status === 401) {
+      localStorage.removeItem(API_KEY_STORAGE)
+      window.dispatchEvent(new Event('lgk:unauthorized'))
+    }
+    throw await apiErrorFrom(res)
   }
 
   // Capture headers before consuming the body
