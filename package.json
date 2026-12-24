@@ -80,7 +80,7 @@
     "typescript": "^5.1.3"
   },
   "lint-staged": {
-    "*.ts": "eslint --fix"
+    "{src,test,scripts,spikes,prisma}/**/*.ts": "eslint --fix"
   },
   "jest": {
     "moduleFileExtensions": [
