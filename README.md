@@ -6,7 +6,7 @@ A production-grade API gateway that sits between your applications and LLM provi
 
 Link: TBD
 
-Free hosting: the API sleeps when idle; the first request takes about a minute.
+Free hosting: the API is kept awake from about 07:30 to 23:30 IST; outside those hours it sleeps when idle and the first request takes about a minute.
 
 "Try the live demo" gives you your own throwaway tenant (after a Cloudflare bot check): a 30-minute API key, 10 prepaid credits and Gemini's free tier as the model, at 5 requests a minute and at most 512 output tokens per request. Watch the credits drain; when the wallet is empty the gateway refuses the call with 402 before it reaches the model. Demo tenants are deleted after 24 hours. The demo runs on Gemini's free tier, so don't enter personal details.
 
