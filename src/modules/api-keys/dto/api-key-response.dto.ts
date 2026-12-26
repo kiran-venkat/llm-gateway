@@ -7,6 +7,8 @@ export interface ApiKeyResponseDto {
   key: string;
   key_prefix: string;
   name: string | null;
+  /** Extra permissions (e.g. 'budget:write'); [] for a default key. */
+  scopes: string[];
   created_at: Date;
 }
 
@@ -19,6 +21,7 @@ export interface ApiKeyListItemDto {
   key_prefix: string;
   name: string | null;
   is_active: boolean;
+  scopes: string[];
   last_used_at: Date | null;
   expires_at: Date | null;
   created_at: Date;

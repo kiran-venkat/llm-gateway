@@ -34,6 +34,7 @@ model Tenant {
   billingAccount  BillingAccount?
   ledgerAccounts  LedgerAccount[]
   journalEntries  JournalEntry[]
+  mcpToolCalls    McpToolCall[]
 
   @@index([isDemo, createdAt])
   @@map("tenants")
@@ -49,6 +50,9 @@ model ApiKey {
   lastUsedAt DateTime? @db.Timestamptz()
   expiresAt  DateTime? @db.Timestamptz()
   createdAt  DateTime  @default(now()) @db.Timestamptz()
+  /// Extra permissions beyond the default read access. Allowlist:
+  /// 'budget:write' (MCP set_budget). Set only at creation (admin API).
+  scopes     String[]  @default([])
 
   tenant       Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   requests     Request[]
@@ -495,4 +499,30 @@ model DemoSession {
   @@index([createdAt])
   @@index([ipHash, createdAt])
   @@map("demo_sessions")
+}
+
+// ─── MCP server (src/modules/mcp, docs/plans/mcp.md) ───────────────────────
+
+/// One row per authenticated MCP tools/call, whatever the outcome. Append-only
+/// (trigger): UPDATE is rejected, DELETE only through demo_purge_tenant()
+/// (so a real tenant with audit rows cannot be deleted). args are redacted
+/// (confirmToken) and truncated.
+model McpToolCall {
+  id         String   @id @default(uuid()) @db.Uuid
+  tenantId   String   @map("tenant_id") @db.Uuid
+  apiKeyId   String?  @map("api_key_id") @db.Uuid
+  requestId  String?  @map("request_id") @db.VarChar
+  tool       String   @db.VarChar(64)
+  args       Json
+  /// ok | error
+  outcome    String   @db.VarChar(8)
+  /// NULL when outcome = ok; one of the contract's error codes otherwise
+  errorCode  String?  @map("error_code") @db.VarChar(32)
+  durationMs Int      @map("duration_ms")
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz()
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, createdAt(sort: Desc)])
+  @@map("mcp_tool_calls")
 }

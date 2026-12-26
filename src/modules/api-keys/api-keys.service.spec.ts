@@ -23,6 +23,7 @@ function makeApiKey(overrides: Partial<ApiKey> = {}): ApiKey {
     lastUsedAt: null,
     expiresAt: null,
     createdAt: new Date('2026-01-01T00:00:00Z'),
+    scopes: [],
     ...overrides,
   };
 }
@@ -141,6 +142,25 @@ describe('ApiKeysService', () => {
         unknown
       >;
       expect(createArg).not.toHaveProperty('expiresAt');
+    });
+
+    it('stores and returns scopes when given', async () => {
+      repo.create.mockImplementation(async (_tenantId, data) =>
+        makeApiKey({ scopes: data['scopes'] as string[] }),
+      );
+      const result = await service.generate(TENANT_ID, {
+        scopes: ['budget:write'],
+      });
+      expect(repo.create.mock.calls[0][1]).toMatchObject({
+        scopes: ['budget:write'],
+      });
+      expect(result.scopes).toEqual(['budget:write']);
+    });
+
+    it('omits scopes (DB default empty) when not given', async () => {
+      const result = await service.generate(TENANT_ID, {});
+      expect(repo.create.mock.calls[0][1]).not.toHaveProperty('scopes');
+      expect(result.scopes).toEqual([]);
     });
 
     it('generates a different key on every call', async () => {
