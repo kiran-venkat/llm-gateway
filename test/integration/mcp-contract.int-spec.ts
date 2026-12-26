@@ -693,8 +693,18 @@ describe('MCP server contract (integration)', () => {
   // ═══════════════════════════════════════════════════════════════════════════
 
   describe('get_usage', () => {
+    // Compares the four metrics only: series points also carry `date`, which
+    // each test asserts separately (the series' date list).
     function expectPoint(actual: UsagePoint, want: UsagePoint): void {
-      expect({ ...actual, costUsd: 0 }).toEqual({ ...want, costUsd: 0 });
+      expect({
+        requests: actual.requests,
+        inputTokens: actual.inputTokens,
+        outputTokens: actual.outputTokens,
+      }).toEqual({
+        requests: want.requests,
+        inputTokens: want.inputTokens,
+        outputTokens: want.outputTokens,
+      });
       expect(actual.costUsd).toBeCloseTo(want.costUsd, 6);
     }
 
@@ -1783,8 +1793,10 @@ describe('MCP server contract (integration)', () => {
             max_tokens: 5,
           });
 
+      // The proxy's existing budget block (RateLimitGuard): 402
+      // budget_exceeded. The contract does not change the hot path.
       const blocked = await chat();
-      expect(blocked.status).toBe(429);
+      expect(blocked.status).toBe(402);
       expect(JSON.stringify(blocked.body)).toContain('budget_exceeded');
 
       const client = await mcp(seeded.apiKey);
@@ -1845,7 +1857,7 @@ describe('MCP server contract (integration)', () => {
       expectOk(await confirm(client, 10, dry10.confirmToken));
       expect(await t.redis.exists(flag)).toBe(1);
       const blocked = await chat();
-      expect(blocked.status).toBe(429);
+      expect(blocked.status).toBe(402); // RateLimitGuard's budget block
       expect(JSON.stringify(blocked.body)).toContain('budget_exceeded');
       await t.drainQueues();
     });
@@ -2763,6 +2775,15 @@ describe('MCP server contract (integration)', () => {
           .get('MCP_CONFIRM_SECRET');
       });
       offUrl = await listen(off);
+    });
+
+    // The outer beforeEach's resetDb() calls loadTestEnv(), which re-applies
+    // .env.test (including MCP_CONFIRM_SECRET) to process.env, and Nest's
+    // ConfigService falls back to process.env at read time for keys the
+    // validated config lacks. Remove it again after that hook, so the app
+    // really runs without a secret for the whole test.
+    beforeEach(() => {
+      delete process.env.MCP_CONFIRM_SECRET;
     });
 
     afterAll(async () => {
