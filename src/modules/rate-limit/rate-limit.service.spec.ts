@@ -189,4 +189,36 @@ describe('RateLimitService', () => {
       expect.any(String), // member
     );
   });
+  describe('hitSlidingWindow (MCP per-key limit)', () => {
+    const KEY = 'tenant:tenant-abc:mcp:rl:key-1';
+
+    it('allows `limit` hits, then rejects without adding more', async () => {
+      for (let i = 0; i < 3; i++) {
+        const r = await service.hitSlidingWindow(KEY, 60_000, 3);
+        expect(r).toEqual({ allowed: true, remaining: 3 - i - 1 });
+      }
+      const over = await service.hitSlidingWindow(KEY, 60_000, 3);
+      expect(over.allowed).toBe(false);
+      expect(await redis.zcard(KEY)).toBe(3);
+    });
+
+    it('keys are independent', async () => {
+      await service.hitSlidingWindow(KEY, 60_000, 1);
+      const other = await service.hitSlidingWindow(`${KEY}-other`, 60_000, 1);
+      expect(other.allowed).toBe(true);
+    });
+
+    it('old hits slide out of the window', async () => {
+      const now = Date.now();
+      const spy = jest.spyOn(Date, 'now').mockReturnValue(now);
+      await service.hitSlidingWindow(KEY, 60_000, 1);
+      expect((await service.hitSlidingWindow(KEY, 60_000, 1)).allowed).toBe(
+        false,
+      );
+      spy.mockReturnValue(now + 60_001);
+      expect((await service.hitSlidingWindow(KEY, 60_000, 1)).allowed).toBe(
+        true,
+      );
+    });
+  });
 });
