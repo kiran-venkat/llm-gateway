@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { Request, Response } from 'express';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { AppLoggerService } from '../../common/logger/app-logger.service';
 import { AuthContext } from '../../common/interfaces/auth-context.interface';
 import { RateLimitService } from '../rate-limit/rate-limit.service';
@@ -44,6 +45,15 @@ function isToolCall(m: unknown): m is JsonObject & { method: 'tools/call' } {
   return isRequest(m) && m['method'] === 'tools/call';
 }
 
+/**
+ * A tools/call request whose params the SDK rejects before any handler runs
+ * (params missing, `name` not a string, `arguments` not an object): it would
+ * get an unaudited JSON-RPC protocol error, so McpService answers it itself.
+ */
+export function isMalformedToolCall(m: unknown): boolean {
+  return isToolCall(m) && !CallToolRequestSchema.safeParse(m).success;
+}
+
 /** What the rate-limit path needs to know about a POST body. */
 export interface McpBodySummary {
   /** tools/call requests: id, tool name (undefined if missing) and arguments. */
@@ -58,17 +68,19 @@ export interface McpBodySummary {
   singleId: string | number | null;
 }
 
+function toolCallSummary(m: JsonObject): McpBodySummary['toolCalls'][number] {
+  const params = isObject(m['params']) ? m['params'] : {};
+  return {
+    id: m['id'] as string | number,
+    name: typeof params['name'] === 'string' ? params['name'] : undefined,
+    args: params['arguments'],
+  };
+}
+
 export function summarizeBody(body: unknown): McpBodySummary {
   const messages = Array.isArray(body) ? body : [body];
   const requests = messages.filter(isRequest);
-  const toolCalls = requests.filter(isToolCall).map((m) => {
-    const params = isObject(m['params']) ? m['params'] : {};
-    return {
-      id: m['id'] as string | number,
-      name: typeof params['name'] === 'string' ? params['name'] : undefined,
-      args: params['arguments'],
-    };
-  });
+  const toolCalls = requests.filter(isToolCall).map(toolCallSummary);
   const single = !Array.isArray(body) && isRequest(body) ? body : null;
   return {
     toolCalls,
@@ -115,6 +127,7 @@ export class McpService {
       await this.rejectOverLimit(body, ctx, res);
       return;
     }
+    if (await this.answerMalformedToolCalls(body, ctx, res)) return;
 
     const server = this.factory.create(ctx);
     const transport = new StreamableHTTPServerTransport({
@@ -139,6 +152,32 @@ export class McpService {
         res.status(500).json(jsonRpcError(-32603, 'Internal server error'));
       }
     }
+  }
+
+  /**
+   * Every authenticated tools/call is audited, including those the SDK would
+   * reject as a protocol error before our tools/call handler runs (params
+   * missing, `name` not a string, `arguments` not an object). Each such call
+   * gets an audited `invalid_input` row. A single request is answered here
+   * with an `invalid_input` tool error (returns true); in a batch (not used
+   * by current clients) the SDK still answers it with its protocol error.
+   */
+  private async answerMalformedToolCalls(
+    body: unknown,
+    ctx: McpCallContext,
+    res: Response,
+  ): Promise<boolean> {
+    const messages = Array.isArray(body) ? body : [body];
+    const malformed = messages.filter(isMalformedToolCall) as JsonObject[];
+    if (malformed.length === 0) return false;
+    const replies = [];
+    for (const call of malformed.map(toolCallSummary)) {
+      const result = await this.runner.runMalformed(call.name, call.args, ctx);
+      replies.push({ jsonrpc: '2.0' as const, id: call.id, result });
+    }
+    if (Array.isArray(body)) return false;
+    res.status(200).json(replies[0]);
+    return true;
   }
 
   /**

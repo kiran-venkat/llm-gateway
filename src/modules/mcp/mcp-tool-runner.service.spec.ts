@@ -183,6 +183,17 @@ describe('McpToolRunner', () => {
     });
   });
 
+  it('runMalformed audits invalid_input under the name, or unknown', async () => {
+    expect(
+      parseError(await runner.runMalformed('check_budget', [1, 2], CTX)).code,
+    ).toBe('invalid_input');
+    await runner.runMalformed(undefined, undefined, CTX);
+    expect(rows.map((r) => [r.tool, r.errorCode, r.args])).toEqual([
+      ['check_budget', 'invalid_input', { value: [1, 2] }],
+      ['unknown', 'invalid_input', {}],
+    ]);
+  });
+
   it('rateLimited audits rate_limited under the name, or unknown', async () => {
     expect(
       parseError(

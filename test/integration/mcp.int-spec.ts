@@ -756,6 +756,55 @@ describe('MCP server (integration)', () => {
       expect(ok.isError).toBeFalsy();
     });
 
+    it('audits a tools/call the SDK would reject (no name, non-object arguments) as invalid_input', async () => {
+      const bodies: Array<{ params?: Json; tool: string; args: Json }> = [
+        { tool: 'unknown', args: {} },
+        { params: {}, tool: 'unknown', args: {} },
+        { params: { name: 42 }, tool: 'unknown', args: {} },
+        {
+          params: { name: 'check_budget', arguments: [1, 2] },
+          tool: 'check_budget',
+          args: { value: [1, 2] },
+        },
+        {
+          params: {
+            name: 'set_budget',
+            arguments: 'x'.repeat(300),
+          },
+          tool: 'set_budget',
+          args: { value: 'x'.repeat(256) },
+        },
+      ];
+      for (const [i, body] of bodies.entries()) {
+        const res = await request(t.server)
+          .post('/mcp')
+          .set('Authorization', `Bearer ${a.apiKey}`)
+          .set('Accept', ACCEPT)
+          .send({
+            jsonrpc: '2.0',
+            id: i + 1,
+            method: 'tools/call',
+            ...(body.params !== undefined && { params: body.params }),
+          });
+        expect(res.status).toBe(200);
+        expect(res.body).toMatchObject({ jsonrpc: '2.0', id: i + 1 });
+        const result = res.body.result as CallToolResult;
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toBeUndefined();
+        expect(errorCode(result)).toBe('invalid_input');
+      }
+      const rows = await auditRows(a.tenantId);
+      expect(
+        rows.map((r) => ({ tool: r.tool, args: r.args, code: r.errorCode })),
+      ).toEqual(
+        bodies.map((b) => ({
+          tool: b.tool,
+          args: b.args,
+          code: 'invalid_input',
+        })),
+      );
+    });
+
     it('audits an unknown tool name as invalid_input', async () => {
       const client = await connect(a.apiKey);
       const res = await call(client, 'drop_tables', { x: 1 });

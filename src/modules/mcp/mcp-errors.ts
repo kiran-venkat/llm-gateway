@@ -1,6 +1,7 @@
 /**
  * Tool-level error codes (docs/plans/mcp.md, "Errors"). A tool that fails
- * returns `isError: true` with `structuredContent: { error: { code, message } }`.
+ * returns `isError: true`, no structuredContent, and one text item holding
+ * `{"error":{"code","message"}}` (toolErrorResult).
  * Never rename a code: MCP clients and the contract tests match on them.
  */
 export const MCP_ERROR_CODES = [

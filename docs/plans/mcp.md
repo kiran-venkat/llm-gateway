@@ -1,6 +1,6 @@
 # MCP server: contract
 
-Status: contract frozen 2026-12-26, amended the same day (error shape, audit delete, rate limit, budget flag, scopes, token, date range). Implementation on `feat/mcp-server`; black-box contract tests on `feat/mcp-contract-tests`.
+Status: contract frozen 2026-12-26, amended the same day (error shape, audit delete, rate limit, budget flag, scopes, token, date range; audit of malformed tools/call). Implementation on `feat/mcp-server`; black-box contract tests on `feat/mcp-contract-tests`.
 
 ## Goal
 
@@ -119,7 +119,7 @@ Tool-level failures are returned as a tool result with `isError: true` and **no 
 ## Audit log
 
 Add a new table `mcp_tool_calls` with these columns: `id uuid pk`, `tenant_id uuid` (FK to tenants with cascade), `api_key_id uuid null`, `request_id varchar null`, `tool varchar(64)`, `args jsonb`, `outcome varchar(8)` (`'ok'` | `'error'`), `error_code varchar(32) null`, `duration_ms int`, `created_at timestamptz default now()`, plus an index on `(tenant_id, created_at desc)`.
-- **Exactly one row per authenticated `tools/call`**, including invalid input, forbidden, rate-limited and errored calls.
+- **Exactly one row per authenticated `tools/call`**, including invalid input, forbidden, rate-limited and errored calls. That includes a `tools/call` whose params the SDK would reject before any handler runs (no `params`, `name` not a string, `arguments` not an object): it is audited as `invalid_input` under `params.name` (or `'unknown'`), and a single request gets the `invalid_input` tool error. Inside a JSON-RPC batch it is still audited, and the SDK answers it with its protocol error.
 - Args are redacted: `confirmToken` is replaced with `"[redacted]"`, and strings are truncated to 256 characters.
 - Append-only: a DB trigger rejects UPDATE, and rejects DELETE except through the demo purge path (the existing `llmgw.demo_purge_tenant` setting + `isDemo` check, as `demo_purge_tenant()` uses). There is no cascade exception, so deleting a real tenant that has audit rows is rejected (the same stance as `usage_events`).
 - Fail closed: if the audit insert fails, the call fails with `internal_error`. For `set_budget`, the audit row and the budget update share one transaction.

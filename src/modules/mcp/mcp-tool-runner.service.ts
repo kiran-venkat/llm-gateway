@@ -207,6 +207,29 @@ export class McpToolRunner {
   }
 
   /**
+   * A tools/call whose params are not even a valid tools/call (params
+   * missing, `name` not a string, `arguments` not an object), which the SDK
+   * would reject before any tool runs: audited as invalid_input under its
+   * name ('unknown' if missing), then returned as an invalid_input tool error.
+   */
+  async runMalformed(
+    tool: string | undefined,
+    rawArgs: unknown,
+    ctx: McpCallContext,
+  ): Promise<CallToolResult> {
+    const name = tool === undefined || tool === '' ? 'unknown' : tool;
+    return this.fail(
+      new McpToolError(
+        'invalid_input',
+        'Invalid tools/call: params.name must be a string and params.arguments, when present, a JSON object.',
+      ),
+      this.ticket(name, rawArgs, ctx),
+      name,
+      ctx,
+    );
+  }
+
+  /**
    * A tools/call over the per-key rate limit (it never reaches the tool):
    * audited as rate_limited under its tool name ('unknown' if missing),
    * then returned as a rate_limited tool error.
