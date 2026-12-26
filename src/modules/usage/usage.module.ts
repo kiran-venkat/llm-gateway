@@ -8,6 +8,7 @@ import { DailyCloseJob } from './jobs/daily-close.job';
 import { CostCalculatorService } from './cost-calculator.service';
 import { UsageRepository } from './usage.repository';
 import { BudgetCheckerService } from './budget-checker.service';
+import { BudgetFlagService } from './budget-flag.service';
 
 @Module({
   imports: [
@@ -24,7 +25,13 @@ import { BudgetCheckerService } from './budget-checker.service';
     CostCalculatorService,
     UsageRepository,
     BudgetCheckerService,
+    BudgetFlagService,
   ],
-  exports: [CostCalculatorService, UsageRepository, BudgetCheckerService],
+  exports: [
+    CostCalculatorService,
+    UsageRepository,
+    BudgetCheckerService,
+    BudgetFlagService,
+  ],
 })
 export class UsageModule {}
