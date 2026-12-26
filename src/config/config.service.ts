@@ -143,6 +143,15 @@ export class AppConfigService {
     return Number.isFinite(n) ? n : fallback;
   }
 
+  /**
+   * MCP_CONFIRM_SECRET (HMAC key for MCP set_budget confirm tokens), or
+   * undefined when unset or empty: MCP budget writes are then disabled.
+   */
+  getMcpConfirmSecret(): string | undefined {
+    const value = this.config.get<string>('MCP_CONFIRM_SECRET');
+    return typeof value === 'string' && value.length > 0 ? value : undefined;
+  }
+
   /** True only outside production (enforced by the Joi schema). */
   isMockProviderEnabled(): boolean {
     // Joi converts 'true' to a boolean; accept the raw string as well so the

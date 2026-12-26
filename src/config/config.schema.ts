@@ -74,6 +74,13 @@ export const configValidationSchema = Joi.object({
   // the client's address. 0 = trust none (local). Only used for the demo caps.
   TRUST_PROXY_HOPS: Joi.number().integer().min(0).max(10).default(0),
 
+  // MCP server (src/modules/mcp): HMAC key for set_budget confirm tokens.
+  // Optional; at least 32 bytes when set. Absent or empty → set_budget is
+  // disabled (writes_disabled) and every read tool still works.
+  MCP_CONFIRM_SECRET: Joi.string().empty('').min(32, 'utf8').messages({
+    'string.min': 'MCP_CONFIRM_SECRET must be at least 32 bytes when set',
+  }),
+
   // ── Public demo (src/modules/demo). Off by default: the endpoint is a 404. ──
   DEMO_MODE: Joi.boolean().default(false),
   // Kill switch for new sessions (existing demo keys keep working until expiry).
