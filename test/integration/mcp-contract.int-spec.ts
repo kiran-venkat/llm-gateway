@@ -2675,6 +2675,133 @@ describe('MCP server contract (integration)', () => {
         error_code: 'rate_limited',
       });
     }, 90_000);
+
+    // Amended: audit ceiling at 2x the limit. Over the limit, tools/call
+    // messages 61-120 in the window get the audited rate_limited error;
+    // beyond that the whole POST gets 429 with no audit row.
+    it('audits rate_limited only up to 2x the limit; beyond it every POST is 429 with no audit row', async () => {
+      const key = await createApiKey(t.prisma, A.tenantId);
+      const mine = async () =>
+        (await auditRows(t.prisma, A.tenantId)).filter(
+          (r) => r.api_key_id === key.apiKeyId,
+        );
+      for (let i = 1; i <= 120; i += 1) {
+        const res = await rawToolCall(
+          baseUrl,
+          key.apiKey,
+          i,
+          'check_budget',
+          {},
+        );
+        expect(res.status).toBe(200);
+        const code = rawErrorCode(rawResult(res));
+        if (i <= 60 ? code !== undefined : code !== 'rate_limited') {
+          throw new Error(
+            `request ${i}: unexpected outcome ${res.body.slice(0, 300)}`,
+          );
+        }
+      }
+      const before = await mine();
+      expect(before).toHaveLength(120);
+      expect(
+        before.filter((r) => r.error_code === 'rate_limited'),
+      ).toHaveLength(60);
+
+      for (const id of [121, 122, 123]) {
+        const over = await rawToolCall(
+          baseUrl,
+          key.apiKey,
+          id,
+          'get_usage',
+          {},
+        );
+        expect(over.status).toBe(429);
+        const body = JSON.parse(over.body) as Json;
+        expect(body).toMatchObject({ jsonrpc: '2.0', id });
+        expect(typeof (body['error'] as Json)['code']).toBe('number');
+        assertNoLeak(over.body);
+      }
+      const list = await rawMcp(
+        baseUrl,
+        'POST',
+        { Authorization: `Bearer ${key.apiKey}` },
+        { jsonrpc: '2.0', id: 124, method: 'tools/list', params: {} },
+      );
+      expect(list.status).toBe(429);
+      expect(await mine()).toHaveLength(120);
+
+      // One warning per key per window is deduplicated under this key.
+      const warnKey = `tenant:${A.tenantId}:mcp:rlwarn:${key.apiKeyId}`;
+      expect(await t.redis.exists(warnKey)).toBe(1);
+      const ttl = await t.redis.ttl(warnKey);
+      expect(ttl).toBeGreaterThan(0);
+      expect(ttl).toBeLessThanOrEqual(60);
+
+      // Other keys are unaffected.
+      const other = await rawToolCall(baseUrl, A.apiKey, 1, 'check_budget', {});
+      expect(rawErrorCode(rawResult(other))).toBeUndefined();
+    }, 120_000);
+
+    // Amended: every JSON-RPC message counts (a batch of n costs n), and a
+    // batch may hold at most 10 messages.
+    it('a batch of 10 tools/call costs 10 slots; a batch of 11 is HTTP 400, costs 1 and is not audited', async () => {
+      const key = await createApiKey(t.prisma, A.tenantId);
+      const rlKey = `tenant:${A.tenantId}:mcp:rl:${key.apiKeyId}`;
+      const calls = (n: number, from: number) =>
+        Array.from({ length: n }, (_, i) => ({
+          jsonrpc: '2.0',
+          id: from + i,
+          method: 'tools/call',
+          params: { name: 'check_budget', arguments: {} },
+        }));
+      const headers = { Authorization: `Bearer ${key.apiKey}` };
+
+      const ten = await rawMcp(baseUrl, 'POST', headers, calls(10, 1));
+      expect(ten.status).toBe(200);
+      expect(ten.messages).toHaveLength(10);
+      expect(
+        ten.messages.every(
+          (m) => (m['result'] as Json | undefined)?.['isError'] !== true,
+        ),
+      ).toBe(true);
+      expect(await t.redis.zcard(rlKey)).toBe(10);
+      expect(
+        (await auditRows(t.prisma, A.tenantId)).filter(
+          (r) => r.api_key_id === key.apiKeyId,
+        ),
+      ).toHaveLength(10);
+
+      const eleven = await rawMcp(baseUrl, 'POST', headers, calls(11, 100));
+      expect(eleven.status).toBe(400);
+      const body = JSON.parse(eleven.body) as Json;
+      expect(body).toMatchObject({ jsonrpc: '2.0', id: null });
+      expect(typeof (body['error'] as Json)['code']).toBe('number');
+      assertNoLeak(eleven.body);
+      expect(await t.redis.zcard(rlKey)).toBe(11);
+      expect(
+        (await auditRows(t.prisma, A.tenantId)).filter(
+          (r) => r.api_key_id === key.apiKeyId,
+        ),
+      ).toHaveLength(10);
+
+      // Four more batches of 10 fit (11 -> 51 slots used, 9 left) ...
+      for (let i = 0; i < 4; i += 1) {
+        expect(
+          (await rawMcp(baseUrl, 'POST', headers, calls(10, 200 + i * 10)))
+            .status,
+        ).toBe(200);
+      }
+      expect(await t.redis.zcard(rlKey)).toBe(51);
+      // ... and a batch needing more slots than remain is limited as a whole:
+      // its tools/calls get audited rate_limited errors, none runs.
+      const tooBig = await rawMcp(baseUrl, 'POST', headers, calls(10, 300));
+      expect(tooBig.status).toBe(200);
+      expect(tooBig.messages).toHaveLength(10);
+      expect(
+        tooBig.messages.map((m) => rawErrorCode(m['result'] as Json)),
+      ).toEqual(Array(10).fill('rate_limited'));
+      expect(await t.redis.zcard(rlKey)).toBe(51);
+    }, 60_000);
   });
 
   // ═══════════════════════════════════════════════════════════════════════════

@@ -1,6 +1,6 @@
 # MCP server: contract
 
-Status: contract frozen 2026-12-26, amended the same day (error shape, audit delete, rate limit, budget flag, scopes, token, date range; audit of malformed tools/call). Implementation on `feat/mcp-server`; black-box contract tests on `feat/mcp-contract-tests`.
+Status: contract frozen 2026-12-26, amended the same day (error shape, audit delete, rate limit, budget flag, scopes, token, date range; audit of malformed tools/call; batch cap, per-message limit and audit ceiling). Implementation on `feat/mcp-server`; black-box contract tests on `feat/mcp-contract-tests`.
 
 ## Goal
 
@@ -18,9 +18,11 @@ Expose the gateway as a Model Context Protocol server, so that Claude Code, Clau
 - Run in **stateless mode**: no session id, a fresh server and transport per request (see the SDK's stateless example). JSON responses are fine. This keeps horizontal scaling free.
 - Endpoint: `POST /mcp`, mounted in the Nest app. `GET /mcp` and `DELETE /mcp` return 405, with a JSON-RPC error body.
 - Auth: `Authorization: Bearer <tenant API key>`, enforced by the existing `AuthGuard` before any MCP handling. A missing, invalid, expired or inactive key returns HTTP 401. The tenant and API key come **only** from the `AuthContext`.
-- Rate limit: 60 MCP requests a minute per API key, in a Redis sliding window under `tenant:{id}:mcp:rl:{apiKeyId}`. Reuse the existing Lua limiter where it fits. The limiter counts **every authenticated `POST /mcp`** (initialize, tools/list, tools/call, ping, notifications), per key. Over the limit:
-  - a `tools/call` request gets a `rate_limited` tool error (the error shape below), audited with `tool` = `params.name` truncated to 64 characters, or `'unknown'` if it is missing;
-  - any other JSON-RPC method gets HTTP 429 with a JSON-RPC error body, and is not audited.
+- Batches: a JSON-RPC batch holds at most **10 messages**. A larger batch gets HTTP 400 with a JSON-RPC error body (`id: null`), is not audited, runs nothing, and costs 1 against the limit below.
+- Rate limit: 60 MCP **messages** a minute per API key, in a Redis sliding window under `tenant:{id}:mcp:rl:{apiKeyId}`, on the existing Lua limiter (extended with an atomic cost argument; existing callers unchanged). Every JSON-RPC message in an authenticated `POST /mcp` counts (initialize, tools/list, tools/call, ping, notifications): a single message costs 1, a batch of n costs n, all or nothing. A POST that does not fit is over the limit as a whole. Over the limit:
+  - `tools/call` messages get a `rate_limited` tool error (the error shape below), audited with `tool` = `params.name` truncated to 64 characters, or `'unknown'` if it is missing, but only **up to an audit ceiling of 2× the limit**: per key per window, at most 60 more over-limit `tools/call` messages are audited (the 61st–120th), counted in a second window under `tenant:{id}:mcp:rlover:{apiKeyId}` (a batch takes one slot per `tools/call`, all or nothing);
+  - beyond the ceiling, the whole POST gets HTTP 429 with a JSON-RPC error body and **no audit row**, and the server logs one warning per key per window (deduplicated with `SET NX` on `tenant:{id}:mcp:rlwarn:{apiKeyId}`, TTL one window). Audit writes are so bounded to about 120 rows per key per minute;
+  - any other JSON-RPC method gets HTTP 429 with a JSON-RPC error body, and is not audited. A batch mixing `tools/call` with other requests gets 429; its `tools/call`s are audited while under the ceiling.
 - Server info: name `llm-gateway`, version from package.json. The `instructions` text explains the tools and the two-step budget flow.
 
 ## Tenant isolation (hard rule)
@@ -119,7 +121,7 @@ Tool-level failures are returned as a tool result with `isError: true` and **no 
 ## Audit log
 
 Add a new table `mcp_tool_calls` with these columns: `id uuid pk`, `tenant_id uuid` (FK to tenants with cascade), `api_key_id uuid null`, `request_id varchar null`, `tool varchar(64)`, `args jsonb`, `outcome varchar(8)` (`'ok'` | `'error'`), `error_code varchar(32) null`, `duration_ms int`, `created_at timestamptz default now()`, plus an index on `(tenant_id, created_at desc)`.
-- **Exactly one row per authenticated `tools/call`**, including invalid input, forbidden, rate-limited and errored calls. That includes a `tools/call` whose params the SDK would reject before any handler runs (no `params`, `name` not a string, `arguments` not an object): it is audited as `invalid_input` under `params.name` (or `'unknown'`), and a single request gets the `invalid_input` tool error. Inside a JSON-RPC batch it is still audited, and the SDK answers it with its protocol error.
+- **Exactly one row per authenticated `tools/call`**, including invalid input, forbidden, rate-limited and errored calls. Two deliberate exceptions bound audit writes (see Rate limit): `tools/call`s in a batch of more than 10 messages (HTTP 400, nothing runs) and over-limit `tools/call`s beyond the 2× audit ceiling (HTTP 429, nothing runs) get no row. That includes a `tools/call` whose params the SDK would reject before any handler runs (no `params`, `name` not a string, `arguments` not an object): it is audited as `invalid_input` under `params.name` (or `'unknown'`), and a single request gets the `invalid_input` tool error. Inside a JSON-RPC batch it is still audited, and the SDK answers it with its protocol error.
 - Args are redacted: `confirmToken` is replaced with `"[redacted]"`, and strings are truncated to 256 characters.
 - Append-only: a DB trigger rejects UPDATE, and rejects DELETE except through the demo purge path (the existing `llmgw.demo_purge_tenant` setting + `isDemo` check, as `demo_purge_tenant()` uses). There is no cascade exception, so deleting a real tenant that has audit rows is rejected (the same stance as `usage_events`).
 - Fail closed: if the audit insert fails, the call fails with `internal_error`. For `set_budget`, the audit row and the budget update share one transaction.
@@ -146,7 +148,7 @@ Add a new table `mcp_tool_calls` with these columns: `id uuid pk`, `tenant_id uu
   - `writes_disabled` when the secret is unset;
   - exactly one audit row per call, with the token redacted;
   - UPDATE on `mcp_tool_calls` is rejected;
-  - the rate limit;
+  - the rate limit, including per-message cost, the 10-message batch cap and the 2× audit ceiling;
   - a `Client` that has called `listTools()` calling a tool that errors gets back an `isError` result, not a thrown exception.
 - All green: `npm run lint:ci`, `npx tsc --noEmit`, `npm test`, `npm run test:int`, `npm run build`. Run `npm run test:concurrency` too; it must stay green.
 - Smoke test against a locally running server with the MCP Inspector CLI (`npx @modelcontextprotocol/inspector --cli <url>/mcp --transport http --header "Authorization: Bearer ..." --method tools/list`, then a `tools/call`).

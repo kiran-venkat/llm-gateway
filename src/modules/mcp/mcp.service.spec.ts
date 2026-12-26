@@ -1,4 +1,6 @@
 import type { Request, Response } from 'express';
+import type { Redis } from 'ioredis';
+import { AppLoggerService } from '../../common/logger/app-logger.service';
 import type { AuthContext } from '../../common/interfaces/auth-context.interface';
 import { RateLimitService } from '../rate-limit/rate-limit.service';
 import { McpServerFactory } from './mcp-server.factory';
@@ -7,6 +9,7 @@ import {
   McpService,
   isMalformedToolCall,
   jsonRpcError,
+  messageCost,
   summarizeBody,
 } from './mcp.service';
 
@@ -93,8 +96,11 @@ describe('McpService over the rate limit', () => {
   } as unknown as AuthContext;
 
   let hit: jest.Mock;
+  let bandAllowed: boolean;
   let rateLimited: jest.Mock;
   let create: jest.Mock;
+  let redisSet: jest.Mock;
+  let warn: jest.SpyInstance;
   let svc: McpService;
   let res: {
     status: jest.Mock;
@@ -103,15 +109,25 @@ describe('McpService over the rate limit', () => {
   };
 
   beforeEach(() => {
-    hit = jest.fn(async () => ({ allowed: false, remaining: 0 }));
+    bandAllowed = true;
+    // The per-key window is full; the audit band follows `bandAllowed`.
+    hit = jest.fn(async (key: string) => ({
+      allowed: key.includes(':mcp:rlover:') ? bandAllowed : false,
+      remaining: 0,
+    }));
     rateLimited = jest.fn(async () =>
       toolErrorResult('rate_limited', 'Rate limit exceeded.'),
     );
     create = jest.fn();
+    redisSet = jest.fn().mockResolvedValueOnce('OK').mockResolvedValue(null);
+    warn = jest
+      .spyOn(AppLoggerService.prototype, 'warn')
+      .mockImplementation(() => undefined);
     svc = new McpService(
       { create } as unknown as McpServerFactory,
       { rateLimited } as unknown as McpToolRunner,
       { hitSlidingWindow: hit } as unknown as RateLimitService,
+      { set: redisSet } as unknown as Redis,
     );
     res = {
       status: jest.fn(() => res),
@@ -125,14 +141,78 @@ describe('McpService over the rate limit', () => {
     return svc.handlePost(req, res as unknown as Response, auth);
   }
 
-  it('counts every POST under the per-key Redis key', async () => {
+  afterEach(() => warn.mockRestore());
+
+  it('counts every message under the per-key Redis key', async () => {
     await post({ jsonrpc: '2.0', id: 1, method: 'ping' });
     expect(hit).toHaveBeenCalledWith(
       'tenant:tenant-1:mcp:rl:key-1',
       60_000,
       60,
+      1,
     );
     expect(create).not.toHaveBeenCalled();
+  });
+
+  it('other method over the limit → 429 without touching the audit band', async () => {
+    await post({ jsonrpc: '2.0', id: 3, method: 'tools/list' });
+    expect(hit).toHaveBeenCalledTimes(1);
+    expect(res.status).toHaveBeenCalledWith(429);
+  });
+
+  it('tools/calls in the audit band take one slot each in tenant:{id}:mcp:rlover:{key}', async () => {
+    await post([
+      { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'a' } },
+      { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'b' } },
+    ]);
+    expect(hit).toHaveBeenLastCalledWith(
+      'tenant:tenant-1:mcp:rlover:key-1',
+      60_000,
+      60,
+      2,
+    );
+    expect(rateLimited).toHaveBeenCalledTimes(2);
+  });
+
+  it('past the audit ceiling → 429, no audit row, one warning per window', async () => {
+    bandAllowed = false;
+    const call = (id: number) => ({
+      jsonrpc: '2.0',
+      id,
+      method: 'tools/call',
+      params: { name: 'check_budget', arguments: {} },
+    });
+    await post(call(121));
+    await post(call(122));
+    expect(rateLimited).not.toHaveBeenCalled();
+    expect(res.status).toHaveBeenNthCalledWith(1, 429);
+    expect(res.status).toHaveBeenNthCalledWith(2, 429);
+    expect(res.json).toHaveBeenLastCalledWith(
+      expect.objectContaining({ id: 122, error: expect.anything() }),
+    );
+    expect(redisSet).toHaveBeenCalledWith(
+      'tenant:tenant-1:mcp:rlwarn:key-1',
+      '1',
+      'EX',
+      60,
+      'NX',
+    );
+    const ceilingWarnings = warn.mock.calls.filter(([msg]) =>
+      String(msg).includes('audit ceiling'),
+    );
+    expect(ceilingWarnings).toHaveLength(1);
+  });
+
+  it('past the ceiling, a Redis error on the warning key still answers 429', async () => {
+    bandAllowed = false;
+    redisSet.mockReset().mockRejectedValue(new Error('redis down'));
+    await post({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'check_budget' },
+    });
+    expect(res.status).toHaveBeenCalledWith(429);
   });
 
   it('tools/call → 200 with an audited rate_limited tool error', async () => {
@@ -240,6 +320,7 @@ describe('McpService under the rate limit', () => {
 
   let runMalformed: jest.Mock;
   let connect: jest.Mock;
+  let hit: jest.Mock;
   let svc: McpService;
   let res: {
     status: jest.Mock;
@@ -255,17 +336,14 @@ describe('McpService under the rate limit', () => {
     connect = jest.fn(async () => {
       throw new Error('sdk reached');
     });
+    hit = jest.fn(async () => ({ allowed: true, remaining: 59 }));
     svc = new McpService(
       {
         create: jest.fn(() => ({ connect, close: jest.fn(async () => {}) })),
       } as unknown as McpServerFactory,
       { runMalformed } as unknown as McpToolRunner,
-      {
-        hitSlidingWindow: jest.fn(async () => ({
-          allowed: true,
-          remaining: 59,
-        })),
-      } as unknown as RateLimitService,
+      { hitSlidingWindow: hit } as unknown as RateLimitService,
+      { set: jest.fn() } as unknown as Redis,
     );
     res = {
       status: jest.fn(() => res),
@@ -279,6 +357,43 @@ describe('McpService under the rate limit', () => {
     const req = { body, requestId: 'req-9' } as unknown as Request;
     return svc.handlePost(req, res as unknown as Response, auth);
   }
+
+  const toolCall = (id: number) => ({
+    jsonrpc: '2.0',
+    id,
+    method: 'tools/call',
+    params: { name: 'check_budget', arguments: {} },
+  });
+
+  it('a batch of 10 tools/calls costs 10 against the per-key limit', async () => {
+    await post(Array.from({ length: 10 }, (_, i) => toolCall(i + 1)));
+    expect(hit).toHaveBeenCalledWith(
+      'tenant:tenant-1:mcp:rl:key-1',
+      60_000,
+      60,
+      10,
+    );
+    expect(connect).toHaveBeenCalled();
+  });
+
+  it('a batch of 11 → HTTP 400 JSON-RPC error, costs 1, never audited or served', async () => {
+    await post(Array.from({ length: 11 }, (_, i) => toolCall(i + 1)));
+    expect(hit).toHaveBeenCalledTimes(1);
+    expect(hit).toHaveBeenCalledWith(
+      'tenant:tenant-1:mcp:rl:key-1',
+      60_000,
+      60,
+      1,
+    );
+    expect(res.status).toHaveBeenCalledWith(400);
+    expect(res.json).toHaveBeenCalledWith({
+      jsonrpc: '2.0',
+      id: null,
+      error: { code: -32600, message: expect.stringMatching(/at most 10/) },
+    });
+    expect(runMalformed).not.toHaveBeenCalled();
+    expect(connect).not.toHaveBeenCalled();
+  });
 
   it('answers a malformed single tools/call itself: audited invalid_input, SDK not reached', async () => {
     await post({
@@ -324,5 +439,14 @@ describe('McpService under the rate limit', () => {
       expect.anything(),
     );
     expect(connect).toHaveBeenCalled();
+  });
+});
+
+describe('messageCost', () => {
+  it('one slot per JSON-RPC message, at least one', () => {
+    expect(messageCost({ jsonrpc: '2.0', id: 1, method: 'ping' })).toBe(1);
+    expect(messageCost([{}, {}, {}])).toBe(3);
+    expect(messageCost([])).toBe(1);
+    expect(messageCost(undefined)).toBe(1);
   });
 });

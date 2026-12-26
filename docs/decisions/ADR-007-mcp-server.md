@@ -107,6 +107,23 @@ capped, characters Postgres `jsonb` rejects replaced).
 Trade-off: an audit-table outage turns read tools off too. That is the point
 of fail-closed; the reads are conveniences, not the hot path.
 
+**Bounded audit writes.** The deployment is public (demo visitors get keys)
+and the DB is a small Neon instance, so "audit every call" must not become a
+write amplifier. Three rules keep it bounded:
+
+- The per-key limit counts every JSON-RPC message (60 a minute), not every
+  POST: a batch of n costs n, atomically in the same Lua script (an optional
+  cost argument; RPM/TPM callers are unchanged). Without it, one POST could
+  carry the SDK's maximum of 100 `tools/call`s for one slot.
+- A batch may hold at most 10 messages; a larger one is refused with HTTP 400
+  before anything runs, unaudited, and costs 1.
+- Over the limit, `tools/call`s keep their audited `rate_limited` result only
+  up to 2× the limit (a second window, `tenant:{id}:mcp:rlover:{apiKeyId}`).
+  Beyond that ceiling the whole POST is a plain HTTP 429 with no audit row
+  and one deduplicated warning per key per window
+  (`tenant:{id}:mcp:rlwarn:{apiKeyId}`). So a flood costs at most about 120
+  audit rows per key per minute, and no tool runs for any unaudited call.
+
 ## Decision 4: scope-gated writes
 
 `api_keys.scopes text[] default '{}'`. The admin create-key endpoint (behind
@@ -130,10 +147,26 @@ current key read access to its own tenant and nothing more.
   fact-loading loop (`explain()`), used by both the proxy and
   `simulate_route`. Same queries in the same order; the router tests are
   unchanged.
-- MCP has its own per-key limit (60 POSTs a minute), separate from the
-  provider RPM/TPM limits, through the same Lua sliding window.
+- MCP has its own per-key limit (60 JSON-RPC messages a minute, batches of
+  at most 10, audit ceiling at 2×), separate from the provider RPM/TPM
+  limits, through the same Lua sliding window.
+- The migration starts with `SET lock_timeout = '5s'`: on a busy DB it fails
+  as a whole instead of queueing application queries behind its locks. Retry
+  with `prisma migrate resolve --rolled-back 20261226120000_mcp_server`, then
+  deploy again.
 - New env var `MCP_CONFIRM_SECRET` (optional, ≥32 characters). Rotating it
   invalidates outstanding tokens, which only costs a new dry run.
+
+## Residual risks (accepted)
+
+- **Budget-flag race.** A `UsageJob` that read the old budget can `SET`
+  `budget:exceeded` just after `set_budget` cleared it, leaving the tenant
+  blocked until the next budget change or month end (admin PATCH of the
+  budget never refreshes the flag either; pre-existing).
+- The confirm nonce is spent before the compare-and-set, so a DB error during
+  apply means running the dry run again.
+- If Redis is down the limiter throws: a `tools/call` gets HTTP 500 and no
+  audit row (fail closed: no tool runs).
 
 ## Affected modules
 
@@ -146,6 +179,7 @@ current key read access to its own tenant and nothing more.
 - `src/modules/api-keys/` (scopes), `src/modules/analytics/` (input/output
   tokens, cache counters), `src/modules/cache/cache.service.ts`
   (`getCounters`), `src/modules/rate-limit/rate-limit.service.ts`
-  (`hitSlidingWindow`).
+  (`hitSlidingWindow`, with a cost) and `sliding-window.lua` (optional cost
+  argument, default 1).
 - Migration `20261226120000_mcp_server`: `api_keys.scopes`, `mcp_tool_calls`
   + append-only trigger, `demo_purge_tenant()` updated.

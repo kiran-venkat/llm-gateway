@@ -1,14 +1,20 @@
 import { Injectable } from '@nestjs/common';
+import { InjectRedis } from '@nestjs-modules/ioredis';
 import { Request, Response } from 'express';
+import { Redis } from 'ioredis';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { AppLoggerService } from '../../common/logger/app-logger.service';
 import { AuthContext } from '../../common/interfaces/auth-context.interface';
 import { RateLimitService } from '../rate-limit/rate-limit.service';
 import {
+  MCP_AUDIT_CEILING_FACTOR,
+  MCP_MAX_BATCH_MESSAGES,
   MCP_RATE_LIMIT_PER_MINUTE,
   MCP_RATE_LIMIT_WINDOW_MS,
   mcpRateLimitKey,
+  mcpRateLimitOverflowKey,
+  mcpRateLimitWarnKey,
 } from './mcp.constants';
 import { McpServerFactory } from './mcp-server.factory';
 import { McpCallContext, McpToolRunner } from './mcp-tool-runner.service';
@@ -89,10 +95,18 @@ export function summarizeBody(body: unknown): McpBodySummary {
   };
 }
 
+/** Slots a POST takes in the per-key window: one per JSON-RPC message. */
+export function messageCost(body: unknown): number {
+  return Array.isArray(body) ? Math.max(1, body.length) : 1;
+}
+
+const WINDOW_SECONDS = MCP_RATE_LIMIT_WINDOW_MS / 1000;
+
 /**
- * Handles POST /mcp after AuthGuard: per-key rate limit, then a fresh
- * McpServer + StreamableHTTPServerTransport (stateless, JSON responses) for
- * this one request, closed when the response closes.
+ * Handles POST /mcp after AuthGuard: batch cap, per-key rate limit (every
+ * message counts), then a fresh McpServer + StreamableHTTPServerTransport
+ * (stateless, JSON responses) for this one request, closed when the
+ * response closes.
  */
 @Injectable()
 export class McpService {
@@ -102,6 +116,7 @@ export class McpService {
     private readonly factory: McpServerFactory,
     private readonly runner: McpToolRunner,
     private readonly rateLimit: RateLimitService,
+    @InjectRedis() private readonly redis: Redis,
   ) {}
 
   async handlePost(
@@ -117,11 +132,34 @@ export class McpService {
       requestId: req.requestId ?? null,
     };
 
-    // Every authenticated POST counts, per key.
+    const limitKey = mcpRateLimitKey(auth.tenantId, auth.apiKeyId);
+
+    // An oversized batch is refused before anything runs: HTTP 400, not
+    // audited, and it still costs 1 against the key's limit.
+    if (Array.isArray(body) && body.length > MCP_MAX_BATCH_MESSAGES) {
+      await this.rateLimit.hitSlidingWindow(
+        limitKey,
+        MCP_RATE_LIMIT_WINDOW_MS,
+        MCP_RATE_LIMIT_PER_MINUTE,
+        1,
+      );
+      res
+        .status(400)
+        .json(
+          jsonRpcError(
+            -32600,
+            `Invalid Request: a batch may hold at most ${MCP_MAX_BATCH_MESSAGES} messages.`,
+          ),
+        );
+      return;
+    }
+
+    // Every message counts, per key: a batch of n costs n (all or nothing).
     const { allowed } = await this.rateLimit.hitSlidingWindow(
-      mcpRateLimitKey(auth.tenantId, auth.apiKeyId),
+      limitKey,
       MCP_RATE_LIMIT_WINDOW_MS,
       MCP_RATE_LIMIT_PER_MINUTE,
+      messageCost(body),
     );
     if (!allowed) {
       await this.rejectOverLimit(body, ctx, res);
@@ -181,10 +219,14 @@ export class McpService {
   }
 
   /**
-   * Over the limit. tools/call requests get a `rate_limited` tool error in a
-   * normal JSON-RPC result (audited; the request never reaches a tool). Any
-   * other method gets HTTP 429 and is not audited. A batch that mixes both
-   * (not used by current clients) gets 429; its tools/calls are still audited.
+   * Over the limit. tools/call messages get a `rate_limited` tool error in a
+   * normal JSON-RPC result (audited; they never reach a tool), but only up to
+   * the audit ceiling: per key per window, at most
+   * limit × (MCP_AUDIT_CEILING_FACTOR − 1) more tools/call messages are
+   * audited (61–120 a minute). Past that ceiling, and for any other method,
+   * the POST gets HTTP 429 with no audit row. A batch that mixes tools/calls
+   * with other requests (not used by current clients) gets 429; its
+   * tools/calls are still audited while under the ceiling.
    */
   private async rejectOverLimit(
     body: unknown,
@@ -192,6 +234,23 @@ export class McpService {
     res: Response,
   ): Promise<void> {
     const summary = summarizeBody(body);
+    if (summary.toolCalls.length === 0) {
+      this.tooManyRequests(res, summary.singleId);
+      return;
+    }
+
+    const band = await this.rateLimit.hitSlidingWindow(
+      mcpRateLimitOverflowKey(ctx.tenantId, ctx.apiKeyId),
+      MCP_RATE_LIMIT_WINDOW_MS,
+      MCP_RATE_LIMIT_PER_MINUTE * (MCP_AUDIT_CEILING_FACTOR - 1),
+      summary.toolCalls.length,
+    );
+    if (!band.allowed) {
+      await this.warnCeilingOncePerWindow(ctx);
+      this.tooManyRequests(res, summary.singleId);
+      return;
+    }
+
     this.logger.warn('MCP rate limit exceeded', {
       requestId: ctx.requestId ?? undefined,
       tenantId: ctx.tenantId,
@@ -202,19 +261,52 @@ export class McpService {
       const result = await this.runner.rateLimited(call.name, call.args, ctx);
       replies.push({ jsonrpc: '2.0' as const, id: call.id, result });
     }
-    if (summary.toolCalls.length > 0 && summary.otherRequests === 0) {
+    if (summary.otherRequests === 0) {
       res.status(200).json(Array.isArray(body) ? replies : replies[0]);
       return;
     }
+    this.tooManyRequests(res, summary.singleId);
+  }
+
+  private tooManyRequests(res: Response, id: string | number | null): void {
     res
       .status(429)
-      .setHeader('Retry-After', String(MCP_RATE_LIMIT_WINDOW_MS / 1000))
+      .setHeader('Retry-After', String(WINDOW_SECONDS))
       .json(
         jsonRpcError(
           -32000,
-          `Rate limit exceeded: ${MCP_RATE_LIMIT_PER_MINUTE} MCP requests per minute per API key.`,
-          summary.singleId,
+          `Rate limit exceeded: ${MCP_RATE_LIMIT_PER_MINUTE} MCP messages per minute per API key.`,
+          id,
         ),
       );
+  }
+
+  /**
+   * One warning per key per window once the audit ceiling is passed
+   * (SET NX on tenant:{id}:mcp:rlwarn:{apiKeyId}), so a flood cannot flood
+   * the logs either. A Redis error here only skips the log line.
+   */
+  private async warnCeilingOncePerWindow(ctx: McpCallContext): Promise<void> {
+    let first: string | null = null;
+    try {
+      first = await this.redis.set(
+        mcpRateLimitWarnKey(ctx.tenantId, ctx.apiKeyId),
+        '1',
+        'EX',
+        WINDOW_SECONDS,
+        'NX',
+      );
+    } catch {
+      return;
+    }
+    if (first === null) return;
+    this.logger.warn(
+      'MCP audit ceiling reached: further over-limit requests from this key get HTTP 429 without an audit row until the window passes',
+      {
+        requestId: ctx.requestId ?? undefined,
+        tenantId: ctx.tenantId,
+        apiKeyId: ctx.apiKeyId,
+      },
+    );
   }
 }

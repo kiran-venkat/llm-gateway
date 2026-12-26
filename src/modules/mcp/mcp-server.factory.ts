@@ -38,7 +38,7 @@ export const MCP_INSTRUCTIONS = [
   'Dates are YYYY-MM-DD UTC days, inclusive; the default range is the last 30 days and the maximum is 92 days. Money is USD.',
   'Changing the budget is a two-step flow with set_budget: (1) call it with monthlyBudgetUsd (a number, or null to remove the budget) and no confirmToken; this is a dry run that changes nothing and returns the projected status and a confirmToken valid for 5 minutes. (2) Show the user the change and, once they agree, call set_budget again with the same monthlyBudgetUsd and that confirmToken. A token works once. If the budget changed in between you get budget_changed: run the dry run again.',
   'set_budget needs an API key with the budget:write scope (forbidden otherwise) and is disabled when the server has no MCP_CONFIRM_SECRET (writes_disabled).',
-  'Errors come back as tool results with isError: true and one text item holding {"error":{"code","message"}}; codes: invalid_input, forbidden, writes_disabled, confirm_invalid, confirm_expired, confirm_replayed, budget_changed, no_route, rate_limited, internal_error. The limit is 60 MCP requests (HTTP POSTs) a minute per API key.',
+  'Errors come back as tool results with isError: true and one text item holding {"error":{"code","message"}}; codes: invalid_input, forbidden, writes_disabled, confirm_invalid, confirm_expired, confirm_replayed, budget_changed, no_route, rate_limited, internal_error. The limit is 60 JSON-RPC messages a minute per API key (a batch of n counts n; at most 10 messages per batch).',
 ].join('\n');
 
 interface ToolEntry {

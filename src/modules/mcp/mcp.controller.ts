@@ -41,10 +41,15 @@ export class McpController {
   })
   @ApiBearerAuth('api-key')
   @ApiResponse({ status: 200, description: 'JSON-RPC response' })
+  @ApiResponse({
+    status: 400,
+    description: 'A JSON-RPC batch of more than 10 messages',
+  })
   @ApiResponse({ status: 401, description: 'Missing or invalid API key' })
   @ApiResponse({
     status: 429,
-    description: 'Over 60 MCP requests a minute for this key',
+    description:
+      'Over 60 MCP messages a minute for this key (well past it: no audit row)',
   })
   @UseGuards(AuthGuard)
   @Post()

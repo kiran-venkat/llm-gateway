@@ -114,8 +114,8 @@ The gateway is also a [Model Context Protocol](https://modelcontextprotocol.io) 
 
 - Endpoint: `POST /mcp`, stateless Streamable HTTP (JSON responses, no session). `GET`/`DELETE /mcp` return 405.
 - Auth: `Authorization: Bearer <tenant API key>` (same keys and `AuthGuard` as the proxy; 401 otherwise). The tenant comes only from the key: no tool takes a tenant id, and input schemas are strict.
-- Limit: 60 MCP requests (HTTP POSTs) a minute per API key. Over it, a `tools/call` gets a `rate_limited` tool error and anything else gets HTTP 429.
-- Every `tools/call` writes one row to the append-only `mcp_tool_calls` audit table (args redacted). If the audit insert fails, the call fails.
+- Limit: 60 JSON-RPC messages a minute per API key (a batch of n counts n; batches hold at most 10 messages, larger ones get HTTP 400). Over the limit, a `tools/call` gets a `rate_limited` tool error, up to twice the limit; beyond that, and for anything else, the request gets HTTP 429.
+- Every `tools/call` writes one row to the append-only `mcp_tool_calls` audit table (args redacted). If the audit insert fails, the call fails. To bound writes, oversized batches and calls beyond twice the limit are refused without an audit row.
 
 | Tool | Kind | What it returns |
 |------|------|-----------------|
