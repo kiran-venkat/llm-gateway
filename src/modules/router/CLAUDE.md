@@ -42,7 +42,8 @@ When adding new OpenAI model families, shorter/more-specific prefixes must come 
 
 | File | Purpose |
 |------|---------|
-| `router.service.ts` | 5-step waterfall + `matchesConditions()` |
+| `route-decision.ts` | Pure `decideRoute(input, facts)` + `matchesRuleConditions()`: returns a decision, a request for more facts (rules / active providers), or none. Shared by `resolve()` and MCP `simulate_route` |
+| `router.service.ts` | `resolve()` (proxy) and `explain()` (decision + step + rule): load facts lazily for `decideRoute()`, same queries as before; `listRules()` for MCP |
 | `router.repository.ts` | NULL-aware routing rule query (raw Prisma) |
 | `router.module.ts` | Exports `RouterService` — imported by `GatewayModule` and `CacheModule` |
 

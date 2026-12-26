@@ -1,20 +1,17 @@
 import { Injectable } from '@nestjs/common';
 import { RoutingRule } from '@prisma/client';
-import { minimatch } from 'minimatch';
 import { GatewayRequest } from '../../common/dto/gateway-request.dto';
 import { GatewayError } from '../../common/dto/gateway-error.dto';
 import { RoutingDecision } from '../../common/interfaces/routing-decision.interface';
 import { ProviderConfigsRepository } from '../providers/provider-configs.repository';
 import { RouterRepository } from './router.repository';
-import { MODEL_PREFIX_MAP, MODEL_PROVIDER_MAP } from './model-map.constant';
-
-/** Shape of the JSONB conditions column on routing_rules */
-interface RuleConditions {
-  model_pattern?: string;
-  tag?: string;
-  max_tokens_gt?: number;
-  max_tokens_lt?: number;
-}
+import {
+  RouteDecision,
+  RouteFacts,
+  RouteInputs,
+  decideRoute,
+  matchesRuleConditions,
+} from './route-decision';
 
 /**
  * Extended GatewayRequest fields used only by the router.
@@ -27,6 +24,8 @@ export interface RouterRequest extends GatewayRequest {
   /** Optional tag for rule matching, from x-tag header */
   xTag?: string;
 }
+
+export type { RouteDecision, RouteInputs, RouteStep } from './route-decision';
 
 @Injectable()
 export class RouterService {
@@ -49,52 +48,67 @@ export class RouterService {
     request: RouterRequest,
     tenantId: string,
   ): Promise<RoutingDecision> {
-    // Step 1 — explicit provider override
-    if (request.xProvider) {
-      return { provider: request.xProvider, model: request.model };
+    const decision = await this.explain(request, tenantId);
+    if (!decision) {
+      // No path found
+      const err: GatewayError = {
+        code: 'unknown',
+        message: `No provider could be resolved for model '${request.model}'. Configure a provider via POST /api/v1/providers.`,
+        provider: '',
+        retryable: false,
+        statusCode: 400,
+      };
+      throw err;
     }
-
-    // Step 2 — routing rules (tenant-specific + global)
-    const rules = await this.routerRepo.findRulesForTenant(tenantId);
-    for (const rule of rules) {
-      if (this.matchesConditions(request, rule.conditions)) {
-        return {
-          provider: rule.targetProvider,
-          model: rule.targetModel,
-          ruleId: rule.id,
-        };
-      }
-    }
-
-    // Step 3 — exact model name lookup
-    const exactProvider = MODEL_PROVIDER_MAP[request.model];
-    if (exactProvider) {
-      return { provider: exactProvider, model: request.model };
-    }
-
-    // Step 4 — prefix matching
-    for (const entry of MODEL_PREFIX_MAP) {
-      if (request.model.startsWith(entry.prefix)) {
-        return { provider: entry.provider, model: request.model };
-      }
-    }
-
-    // Step 5 — fallback to first active provider config for this tenant
-    const activeConfigs =
-      await this.providerConfigsRepo.findActiveByTenant(tenantId);
-    if (activeConfigs.length > 0) {
-      return { provider: activeConfigs[0].provider, model: request.model };
-    }
-
-    // No path found
-    const err: GatewayError = {
-      code: 'unknown',
-      message: `No provider could be resolved for model '${request.model}'. Configure a provider via POST /api/v1/providers.`,
-      provider: '',
-      retryable: false,
-      statusCode: 400,
+    return {
+      provider: decision.provider,
+      model: decision.model,
+      ...(decision.rule !== null && { ruleId: decision.rule.id }),
     };
-    throw err;
+  }
+
+  /**
+   * The routing decision with the step that made it and the matched rule,
+   * or null when no route resolves. Same code as resolve() (which delegates
+   * here), so the MCP simulate_route tool explains exactly what the gateway
+   * would do. Reads only: the rules and, if needed, the tenant's active
+   * provider configs, each loaded lazily and at most once, as before.
+   */
+  async explain(
+    input: RouteInputs,
+    tenantId: string,
+  ): Promise<RouteDecision | null> {
+    const facts: RouteFacts = {};
+    for (;;) {
+      const outcome = decideRoute(input, facts);
+      if (outcome.kind === 'decided') return outcome.decision;
+      if (outcome.kind === 'none') return null;
+      if (outcome.fact === 'rules') {
+        if (facts.rules !== undefined) throw new Error('rules already loaded');
+        facts.rules = await this.routerRepo.findRulesForTenant(tenantId);
+      } else {
+        if (facts.activeProviders !== undefined) {
+          throw new Error('active providers already loaded');
+        }
+        const configs =
+          await this.providerConfigsRepo.findActiveByTenant(tenantId);
+        facts.activeProviders = configs.map((c) => c.provider);
+      }
+    }
+  }
+
+  /**
+   * Routing rules for the tenant (tenant + global), in evaluation order.
+   * Active only: the exact query resolve() uses. includeInactive: also the
+   * inactive ones, same filter and order otherwise.
+   */
+  async listRules(
+    tenantId: string,
+    includeInactive: boolean,
+  ): Promise<RoutingRule[]> {
+    return includeInactive
+      ? this.routerRepo.findAllRulesForTenant(tenantId)
+      : this.routerRepo.findRulesForTenant(tenantId);
   }
 
   /**
@@ -103,41 +117,7 @@ export class RouterService {
    * An empty/null conditions object matches everything.
    */
   matchesConditions(request: RouterRequest, conditions: unknown): boolean {
-    // null/empty conditions = universal match (catch-all rule). Do not change
-    // this to return false — a rule with no conditions is intentionally meant
-    // to match every request (e.g. "route all traffic to provider X").
-    if (!conditions || typeof conditions !== 'object') return true;
-    const c = conditions as RuleConditions;
-
-    if (
-      c.model_pattern !== undefined &&
-      !minimatch(request.model, c.model_pattern)
-    ) {
-      return false;
-    }
-
-    if (c.tag !== undefined && request.xTag !== c.tag) {
-      return false;
-    }
-
-    // If request.maxTokens is undefined, all token-based conditions fail
-    // silently (the rule is skipped). A request without a token constraint
-    // cannot satisfy a token-based rule — this is intentional.
-    if (
-      c.max_tokens_gt !== undefined &&
-      (request.maxTokens === undefined || request.maxTokens <= c.max_tokens_gt)
-    ) {
-      return false;
-    }
-
-    if (
-      c.max_tokens_lt !== undefined &&
-      (request.maxTokens === undefined || request.maxTokens >= c.max_tokens_lt)
-    ) {
-      return false;
-    }
-
-    return true;
+    return matchesRuleConditions(request, conditions);
   }
 
   /** Used in tests and the gateway controller to evaluate a single rule */

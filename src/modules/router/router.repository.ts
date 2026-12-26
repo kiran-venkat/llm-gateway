@@ -33,4 +33,15 @@ export class RouterRepository {
       orderBy: { priority: 'asc' },
     });
   }
+
+  /**
+   * Same as findRulesForTenant() without the is_active filter (MCP
+   * list_routing_rules with includeInactive). Not used by the router.
+   */
+  async findAllRulesForTenant(tenantId: string): Promise<RoutingRule[]> {
+    return this.prisma.routingRule.findMany({
+      where: { OR: [{ tenantId }, { tenantId: null }] },
+      orderBy: { priority: 'asc' },
+    });
+  }
 }
