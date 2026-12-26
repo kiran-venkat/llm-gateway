@@ -94,16 +94,40 @@ function firstText(raw: Json): string {
   return item?.text ?? '';
 }
 
+/**
+ * The `{ error: { code, message } }` object a tool error carries as JSON in
+ * its text content item (contract amendment: tool errors have no
+ * structuredContent).
+ */
+export function parseToolErrorText(text: string): {
+  code: string;
+  message: string;
+} {
+  try {
+    const parsed = JSON.parse(text) as Json;
+    const err = (parsed?.['error'] ?? {}) as Json;
+    return {
+      code: String(err['code'] ?? '<no error.code in text>'),
+      message: typeof err['message'] === 'string' ? err['message'] : '',
+    };
+  } catch {
+    return { code: '<error text is not JSON>', message: '' };
+  }
+}
+
 /** Turn a tools/call result (or a thrown protocol error) into one shape. */
 export function classifyResult(raw: Json): ToolOutcome {
   const structured = raw['structuredContent'] as Json | undefined;
   const text = firstText(raw);
   if (raw['isError'] === true) {
-    const err = (structured?.['error'] ?? {}) as Json;
+    const { code, message } = parseToolErrorText(text);
     return {
       kind: 'tool_error',
-      code: String(err['code'] ?? '<no structuredContent.error.code>'),
-      message: typeof err['message'] === 'string' ? err['message'] : '',
+      code:
+        structured === undefined
+          ? code
+          : '<tool error must not carry structuredContent>',
+      message,
       text,
       raw,
     };
@@ -269,6 +293,12 @@ export async function rawToolCall(
     { Authorization: `Bearer ${apiKey}` },
     toolCallBody(id, name, args),
   );
+}
+
+/** The error code of a raw tools/call error result, if it is one. */
+export function rawErrorCode(result: Json | undefined): string | undefined {
+  if (result?.['isError'] !== true) return undefined;
+  return parseToolErrorText(firstText(result)).code;
 }
 
 /** The tools/call result in a raw response, if any. */
@@ -495,11 +525,9 @@ export async function scanKeys(
 }
 
 // ─── Confirm tokens ──────────────────────────────────────────────────────────
-// Contract: base64url(payload).base64url(HMAC-SHA256(payload, MCP_CONFIRM_SECRET)).
-// "payload" may mean the JSON bytes or the base64url text (JWT style); the
-// tests detect which one a real token uses and forge tokens the same way.
-
-export type SigMode = 'json-bytes' | 'b64-text';
+// Contract (amended): token = payloadB64 + "." + sig, where
+// payloadB64 = base64url(JSON payload) and
+// sig = base64url(HMAC-SHA256(key = secret as UTF-8, data = payloadB64 string)).
 
 export interface TokenPayload {
   v: number;
@@ -534,36 +562,33 @@ export function decodePayload(token: string): TokenPayload {
 }
 
 function hmac(secret: string, data: Buffer | string): Buffer {
-  return createHmac('sha256', secret).update(data).digest();
+  return createHmac('sha256', Buffer.from(secret, 'utf8'))
+    .update(data)
+    .digest();
 }
 
-/** Which reading of "HMAC(payload)" reproduces this token's signature, if any. */
-export function detectSigMode(token: string, secret: string): SigMode | null {
-  const [p, s] = splitToken(token);
-  if (b64url(hmac(secret, Buffer.from(p, 'base64url'))) === s)
-    return 'json-bytes';
-  if (b64url(hmac(secret, p)) === s) return 'b64-text';
-  return null;
+/** The contract signature of a base64url payload string. */
+export function contractSig(payloadB64: string, secret: string): string {
+  return b64url(hmac(secret, payloadB64));
 }
 
-/** Sign arbitrary payload bytes. */
-export function signRaw(
-  payloadBytes: Buffer,
-  secret: string,
-  mode: SigMode,
-): string {
+/** Sign arbitrary payload bytes the contract way. */
+export function signRaw(payloadBytes: Buffer, secret: string): string {
   const p = b64url(payloadBytes);
-  const sig =
-    mode === 'json-bytes' ? hmac(secret, payloadBytes) : hmac(secret, p);
-  return `${p}.${b64url(sig)}`;
+  return `${p}.${contractSig(p, secret)}`;
 }
 
-export function signToken(
-  payload: Json,
-  secret: string,
-  mode: SigMode,
-): string {
-  return signRaw(Buffer.from(JSON.stringify(payload), 'utf8'), secret, mode);
+export function signToken(payload: Json, secret: string): string {
+  return signRaw(Buffer.from(JSON.stringify(payload), 'utf8'), secret);
+}
+
+/**
+ * The NON-contract reading (HMAC over the JSON bytes). A correct server must
+ * reject tokens signed this way.
+ */
+export function signTokenOverJsonBytes(payload: Json, secret: string): string {
+  const bytes = Buffer.from(JSON.stringify(payload), 'utf8');
+  return `${b64url(bytes)}.${b64url(hmac(secret, bytes))}`;
 }
 
 /** Change one character in the middle of a base64url string. */

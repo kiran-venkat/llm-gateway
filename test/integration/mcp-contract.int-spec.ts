@@ -21,12 +21,12 @@ import {
   auditRows,
   callTool,
   connectMcp,
+  contractSig,
   createApiKey,
   createRule,
   createTenant,
   decodePayload,
   describeOutcome,
-  detectSigMode,
   ERROR_CODES,
   expectOk,
   expectToolError,
@@ -34,15 +34,16 @@ import {
   Json,
   ListedTool,
   rawMcp,
+  rawErrorCode,
   rawResult,
   rawToolCall,
   READ_TOOLS,
   scanKeys,
   SeededKey,
   seedUsageDaily,
-  SigMode,
   signRaw,
   signToken,
+  signTokenOverJsonBytes,
   splitToken,
   tenantBudget,
   TOOL_NAMES,
@@ -174,27 +175,20 @@ describe('MCP server contract (integration)', () => {
     return `http://127.0.0.1:${port}`;
   }
 
-  /** A connected SDK client; closed after the test. */
+  /**
+   * A connected SDK client that has listed tools, like Claude Code does, so
+   * the SDK validates every structuredContent it receives; closed after the
+   * test.
+   */
   async function mcp(apiKey: string, url = baseUrl): Promise<Client> {
-    if (!tools) {
-      // Listed on a throwaway client: a client that has listed tools
-      // validates every later structuredContent against the outputSchema,
-      // including error results (see the report on the contract).
-      const lister = await connectMcp(url, apiKey);
-      try {
-        const listed = await lister.listTools();
-        tools = new Map(
-          listed.tools.map((tool) => [
-            tool.name,
-            tool as unknown as ListedTool,
-          ]),
-        );
-      } finally {
-        await lister.close();
-      }
-    }
     const client = await connectMcp(url, apiKey);
     openClients.push(client);
+    const listed = await client.listTools();
+    if (!tools) {
+      tools = new Map(
+        listed.tools.map((tool) => [tool.name, tool as unknown as ListedTool]),
+      );
+    }
     return client;
   }
 
@@ -1631,14 +1625,10 @@ describe('MCP server contract (integration)', () => {
       });
     }
 
-    async function sigMode(token: string): Promise<SigMode> {
-      const mode = detectSigMode(token, TEST_MCP_CONFIRM_SECRET);
-      if (!mode) {
-        throw new Error(
-          'confirm token signature is not HMAC-SHA256(payload, MCP_CONFIRM_SECRET) under either reading of "payload"',
-        );
-      }
-      return mode;
+    /** sig = base64url(HMAC-SHA256(secret_utf8, payloadB64)), exactly. */
+    function expectContractSignature(token: string): void {
+      const [p, sig] = splitToken(token);
+      expect(sig).toBe(contractSig(p, TEST_MCP_CONFIRM_SECRET));
     }
 
     function payload(
@@ -1690,7 +1680,7 @@ describe('MCP server contract (integration)', () => {
       expect(Math.abs(Date.parse(out.expiresAt) - p.exp * 1000)).toBeLessThan(
         2000,
       );
-      await sigMode(out.confirmToken);
+      expectContractSignature(out.confirmToken);
 
       await t.drainQueues();
       expect(await snapshot()).toEqual(before);
@@ -1808,6 +1798,76 @@ describe('MCP server contract (integration)', () => {
       expect(await tenantBudget(t.prisma, seeded.tenantId)).toBe(50);
     });
 
+    it('lowering the budget below month-to-date spend sets budget:exceeded at once; a lowered budget still above spend does not', async () => {
+      const seeded = await seedMockTenant(t.prisma, 'mcp-lowered');
+      await seedMockPricesAndDefaultCard(t.prisma);
+      await t.prisma.$executeRawUnsafe(
+        `UPDATE api_keys SET scopes = ARRAY['budget:write']::text[] WHERE id = $1::uuid`,
+        seeded.apiKeyId,
+      );
+      await t.prisma.tenant.update({
+        where: { id: seeded.tenantId },
+        data: { monthlyBudgetUsd: 100 },
+      });
+      await seedUsageDaily(t.prisma, [
+        {
+          tenantId: seeded.tenantId,
+          provider: 'mock',
+          model: 'mock-small',
+          date: D0,
+          requests: 1,
+          promptTokens: 1,
+          completionTokens: 1,
+          costUsd: '12',
+        },
+      ]);
+      const flag = `tenant:${seeded.tenantId}:budget:exceeded`;
+      const chat = () =>
+        request(t.server)
+          .post('/v1/chat/completions')
+          .set('Authorization', `Bearer ${seeded.apiKey}`)
+          .send({
+            model: 'mock-small',
+            messages: [{ role: 'user', content: `hi ${randomUUID()}` }],
+            max_tokens: 5,
+          });
+      const client = await mcp(seeded.apiKey);
+
+      // 100 -> 50: still above the 12 spent, so no flag.
+      const dry50 = await dryRun(client, 50);
+      expectOk(await confirm(client, 50, dry50.confirmToken));
+      expect(await t.redis.exists(flag)).toBe(0);
+
+      // 50 -> 10: below the 12 spent; enforcement must see it immediately,
+      // without waiting for the next usage job.
+      const dry10 = await dryRun(client, 10);
+      expect(dry10.projectedStatus).toBe('exceeded');
+      expectOk(await confirm(client, 10, dry10.confirmToken));
+      expect(await t.redis.exists(flag)).toBe(1);
+      const blocked = await chat();
+      expect(blocked.status).toBe(429);
+      expect(JSON.stringify(blocked.body)).toContain('budget_exceeded');
+      await t.drainQueues();
+    });
+
+    it('the scope is read from the DB at call time: revoking budget:write applies to the very next call', async () => {
+      const { tenantId, key, client } = await writerTenant();
+      const dry = await dryRun(client, 250); // auth context is now cached
+      await t.prisma.$executeRawUnsafe(
+        `UPDATE api_keys SET scopes = '{}'::text[] WHERE id = $1::uuid`,
+        key.apiKeyId,
+      );
+      expectToolError(
+        await call(client, 'set_budget', { monthlyBudgetUsd: 250 }),
+        'forbidden',
+      );
+      expectToolError(
+        await confirm(client, 250, dry.confirmToken),
+        'forbidden',
+      );
+      expect(await tenantBudget(t.prisma, tenantId)).toBe(100);
+    });
+
     it('null clears the budget', async () => {
       const { tenantId, client } = await writerTenant();
       const dry = await dryRun(client, null);
@@ -1915,7 +1975,7 @@ describe('MCP server contract (integration)', () => {
 
     it('a demo tenant is forbidden on both steps, even with the scope and a validly signed token', async () => {
       const { client: writer } = await writerTenant();
-      const mode = await sigMode((await dryRun(writer, 250)).confirmToken);
+      expectContractSignature((await dryRun(writer, 250)).confirmToken);
       const demoId = await createTenant(t.prisma, {
         slug: 'mcp-demo',
         isDemo: true,
@@ -1933,7 +1993,6 @@ describe('MCP server contract (integration)', () => {
           previous: 100,
         }),
         TEST_MCP_CONFIRM_SECRET,
-        mode,
       );
       expectToolError(await confirm(client, 250, forged), 'forbidden');
       expect(await tenantBudget(t.prisma, demoId)).toBe(100);
@@ -1982,7 +2041,7 @@ describe('MCP server contract (integration)', () => {
 
     it('accepts a token minted from the documented format with the configured secret', async () => {
       const { tenantId, key, client } = await writerTenant();
-      const mode = await sigMode((await dryRun(client, 250)).confirmToken);
+      expectContractSignature((await dryRun(client, 250)).confirmToken);
       const minted = signToken(
         payload({
           tenantId,
@@ -1991,7 +2050,6 @@ describe('MCP server contract (integration)', () => {
           previous: 100,
         }),
         TEST_MCP_CONFIRM_SECRET,
-        mode,
       );
       expect(
         shape<ConfirmOut>(expectOk(await confirm(client, 300, minted))),
@@ -2039,6 +2097,10 @@ describe('MCP server contract (integration)', () => {
         `${p}.${sig}AAAA`,
         `${p}.`,
         `${p}.${Buffer.alloc(32).toString('base64url')}`,
+        // Not base64url at all, of the right length and of another length.
+        `${p}.${'*'.repeat(sig.length)}`,
+        `${p}.${sig.slice(0, -2)}==`,
+        `${p}.%%%`,
       ]) {
         const out = await confirm(client, 250, token);
         if (out.kind !== 'tool_error' || out.code !== 'confirm_invalid') {
@@ -2052,7 +2114,7 @@ describe('MCP server contract (integration)', () => {
 
     it('step 1: garbage and malformed-but-signed payloads are confirm_invalid', async () => {
       const { tenantId, client } = await writerTenant();
-      const mode = await sigMode((await dryRun(client, 250)).confirmToken);
+      expectContractSignature((await dryRun(client, 250)).confirmToken);
       const tokens = [
         'garbage',
         'a.b',
@@ -2063,10 +2125,9 @@ describe('MCP server contract (integration)', () => {
         signRaw(
           Buffer.from('not json at all', 'utf8'),
           TEST_MCP_CONFIRM_SECRET,
-          mode,
         ),
-        signRaw(Buffer.from('[1,2,3]', 'utf8'), TEST_MCP_CONFIRM_SECRET, mode),
-        signRaw(Buffer.from('null', 'utf8'), TEST_MCP_CONFIRM_SECRET, mode),
+        signRaw(Buffer.from('[1,2,3]', 'utf8'), TEST_MCP_CONFIRM_SECRET),
+        signRaw(Buffer.from('null', 'utf8'), TEST_MCP_CONFIRM_SECRET),
       ];
       for (const token of tokens) {
         const out = await confirm(client, 250, token);
@@ -2079,29 +2140,32 @@ describe('MCP server contract (integration)', () => {
 
     it('step 1: a token signed with another secret is confirm_invalid', async () => {
       const { tenantId, key, client } = await writerTenant();
-      const mode = await sigMode((await dryRun(client, 250)).confirmToken);
-      for (const m of [
-        mode,
-        mode === 'json-bytes' ? 'b64-text' : 'json-bytes',
-      ] as SigMode[]) {
-        const forged = signToken(
-          payload({
-            tenantId,
-            apiKeyId: key.apiKeyId,
-            proposed: 300,
-            previous: 100,
-          }),
-          OTHER_SECRET,
-          m,
-        );
-        expectToolError(await confirm(client, 300, forged), 'confirm_invalid');
-      }
+      expectContractSignature((await dryRun(client, 250)).confirmToken);
+      const p = payload({
+        tenantId,
+        apiKeyId: key.apiKeyId,
+        proposed: 300,
+        previous: 100,
+      });
+      expectToolError(
+        await confirm(client, 300, signToken(p, OTHER_SECRET)),
+        'confirm_invalid',
+      );
+      // Right secret, but HMAC over the JSON bytes instead of payloadB64.
+      expectToolError(
+        await confirm(
+          client,
+          300,
+          signTokenOverJsonBytes(p, TEST_MCP_CONFIRM_SECRET),
+        ),
+        'confirm_invalid',
+      );
       expect(await tenantBudget(t.prisma, tenantId)).toBe(100);
     });
 
     it('step 2: an expired token is confirm_expired', async () => {
       const { tenantId, key, client } = await writerTenant();
-      const mode = await sigMode((await dryRun(client, 250)).confirmToken);
+      expectContractSignature((await dryRun(client, 250)).confirmToken);
       const now = Math.floor(Date.now() / 1000);
       for (const exp of [now - 5, now - 3600]) {
         const expired = signToken(
@@ -2113,7 +2177,6 @@ describe('MCP server contract (integration)', () => {
             exp,
           }),
           TEST_MCP_CONFIRM_SECRET,
-          mode,
         );
         expectToolError(await confirm(client, 300, expired), 'confirm_expired');
       }
@@ -2122,7 +2185,7 @@ describe('MCP server contract (integration)', () => {
 
     it('verification order: signature before expiry, expiry before identity', async () => {
       const { tenantId, key, client } = await writerTenant();
-      const mode = await sigMode((await dryRun(client, 250)).confirmToken);
+      expectContractSignature((await dryRun(client, 250)).confirmToken);
       const exp = Math.floor(Date.now() / 1000) - 60;
       const expiredBadSig = signToken(
         payload({
@@ -2133,7 +2196,6 @@ describe('MCP server contract (integration)', () => {
           exp,
         }),
         OTHER_SECRET,
-        mode,
       );
       expectToolError(
         await confirm(client, 300, expiredBadSig),
@@ -2148,7 +2210,6 @@ describe('MCP server contract (integration)', () => {
           exp,
         }),
         TEST_MCP_CONFIRM_SECRET,
-        mode,
       );
       expectToolError(
         await confirm(client, 300, expiredOtherTenant),
@@ -2290,7 +2351,7 @@ describe('MCP server contract (integration)', () => {
   // invalid input, forbidden, rate-limited and errored calls"; "confirmToken
   // is replaced with "[redacted]", and strings are truncated to 256
   // characters"; "Append-only: a DB trigger rejects UPDATE, and rejects DELETE
-  // except through the tenant cascade or demo purge path"; "Fail closed".
+  // except through ... demo purge path" (amended: the demo purge path only); "Fail closed".
   // ═══════════════════════════════════════════════════════════════════════════
 
   describe('audit log (mcp_tool_calls)', () => {
@@ -2298,9 +2359,7 @@ describe('MCP server contract (integration)', () => {
       const id = await createTenant(t.prisma, { slug: 'mcp-audit' }); // no provider config
       const key = await createApiKey(t.prisma, id);
       const client = await mcp(key.apiKey);
-      // tools/list is not a tool call (listed on another client: see mcp())
-      const lister = await mcp(key.apiKey);
-      await lister.listTools();
+      await client.listTools(); // tools/list is not a tool call
       const started = Date.now();
 
       expectOk(await call(client, 'check_budget'));
@@ -2458,17 +2517,19 @@ describe('MCP server contract (integration)', () => {
       expect(await t.prisma.tenant.count({ where: { id: demoId } })).toBe(0);
     });
 
-    it('deleting a tenant cascades to its audit rows', async () => {
+    it('deleting a real tenant that has audit rows is rejected (only the demo purge may delete them)', async () => {
       const id = await createTenant(t.prisma, { slug: 'mcp-cascade' });
       const key = await createApiKey(t.prisma, id);
       expectOk(await call(await mcp(key.apiKey), 'check_budget'));
       expect(await auditRows(t.prisma, id)).toHaveLength(1);
-      await t.prisma.$executeRawUnsafe(
-        `DELETE FROM tenants WHERE id = $1::uuid`,
-        id,
-      );
-      expect(await auditRows(t.prisma, id)).toHaveLength(0);
-      expect(await auditRows(t.prisma, A.tenantId)).toHaveLength(0);
+      await expect(
+        t.prisma.$executeRawUnsafe(
+          `DELETE FROM tenants WHERE id = $1::uuid`,
+          id,
+        ),
+      ).rejects.toThrow();
+      expect(await t.prisma.tenant.count({ where: { id } })).toBe(1);
+      expect(await auditRows(t.prisma, id)).toHaveLength(1);
     });
 
     it('fails closed: a call whose audit insert fails is internal_error, and set_budget rolls back with it', async () => {
@@ -2510,33 +2571,26 @@ describe('MCP server contract (integration)', () => {
   });
 
   // ═══════════════════════════════════════════════════════════════════════════
-  // Rate limit. "60 MCP requests a minute per API key ... under
-  // tenant:{id}:mcp:rl:{apiKeyId}. A call over the limit returns HTTP 429 or
-  // a tool error with code rate_limited. Either way it is audited."
+  // Rate limit (amended). Every authenticated POST /mcp counts, 60 a minute
+  // per API key, under tenant:{id}:mcp:rl:{apiKeyId}. Over the limit,
+  // tools/call gets a rate_limited tool error, audited with tool =
+  // params.name; other methods get HTTP 429 and are not audited.
   // ═══════════════════════════════════════════════════════════════════════════
 
   describe('rate limit', () => {
-    function isRateLimited(
-      res: Awaited<ReturnType<typeof rawToolCall>>,
-    ): boolean {
-      if (res.status === 429) return true;
-      const result = rawResult(res);
-      const error = (result?.['structuredContent'] as Json | undefined)?.[
-        'error'
-      ] as Json | undefined;
-      return result?.['isError'] === true && error?.['code'] === 'rate_limited';
-    }
-
-    it('limits the 61st request in a minute for one key; other keys and tenants are unaffected', async () => {
+    it('counts every POST: 61st tools/call is a rate_limited tool error (audited), other methods get 429 (not audited)', async () => {
       const key = await createApiKey(t.prisma, A.tenantId);
+      // 30 tools/list + 30 tools/call = 60 requests, all allowed.
       for (let i = 1; i <= 60; i += 1) {
-        const res = await rawToolCall(
-          baseUrl,
-          key.apiKey,
-          i,
-          'check_budget',
-          {},
-        );
+        const res =
+          i % 2 === 1
+            ? await rawMcp(
+                baseUrl,
+                'POST',
+                { Authorization: `Bearer ${key.apiKey}` },
+                { jsonrpc: '2.0', id: i, method: 'tools/list', params: {} },
+              )
+            : await rawToolCall(baseUrl, key.apiKey, i, 'check_budget', {});
         const result = rawResult(res);
         if (res.status !== 200 || !result || result['isError'] === true) {
           throw new Error(
@@ -2544,19 +2598,31 @@ describe('MCP server contract (integration)', () => {
           );
         }
       }
-      const over = await rawToolCall(
+
+      const overCall = await rawToolCall(
         baseUrl,
         key.apiKey,
         61,
-        'check_budget',
+        'get_usage',
         {},
       );
       expect({
-        status: over.status,
-        limited: isRateLimited(over),
-        body: over.body.slice(0, 300),
-      }).toMatchObject({ limited: true });
-      assertNoLeak(over.body);
+        status: overCall.status,
+        body: overCall.body.slice(0, 300),
+      }).toMatchObject({ status: 200 });
+      const overResult = rawResult(overCall);
+      expect(overResult?.['structuredContent']).toBeUndefined();
+      expect(rawErrorCode(overResult)).toBe('rate_limited');
+      assertNoLeak(overCall.body);
+
+      const overList = await rawMcp(
+        baseUrl,
+        'POST',
+        { Authorization: `Bearer ${key.apiKey}` },
+        { jsonrpc: '2.0', id: 62, method: 'tools/list', params: {} },
+      );
+      expect(overList.status).toBe(429);
+      assertNoLeak(overList.body);
 
       expect(
         await scanKeys(t.redis, `tenant:${A.tenantId}:mcp:rl:${key.apiKeyId}`),
@@ -2581,14 +2647,18 @@ describe('MCP server contract (integration)', () => {
       expect(otherTenant.status).toBe(200);
       expect(rawResult(otherTenant)?.['isError']).not.toBe(true);
 
+      // 30 ok tools/call + the rate-limited one; tools/list never audited.
       const rows = (await auditRows(t.prisma, A.tenantId)).filter(
         (r) => r.api_key_id === key.apiKeyId,
       );
-      expect(rows).toHaveLength(61);
-      expect(rows.filter((r) => r.error_code === 'rate_limited')).toHaveLength(
-        1,
-      );
-      expect(rows[60]).toMatchObject({
+      expect(rows).toHaveLength(31);
+      expect(
+        rows
+          .slice(0, 30)
+          .every((r) => r.tool === 'check_budget' && r.outcome === 'ok'),
+      ).toBe(true);
+      expect(rows[30]).toMatchObject({
+        tool: 'get_usage',
         outcome: 'error',
         error_code: 'rate_limited',
       });
@@ -2602,15 +2672,44 @@ describe('MCP server contract (integration)', () => {
   // ═══════════════════════════════════════════════════════════════════════════
 
   describe('error hygiene', () => {
-    it('tool errors use the contract shape: isError, structuredContent.error {code, message}, a text item', async () => {
+    it('tool errors are isError with NO structuredContent and a JSON {error:{code,message}} text item', async () => {
       const client = await mcp(A.apiKey);
       const out = await call(client, 'get_usage', { from: 'not-a-date' });
       expectToolError(out, 'invalid_input');
       const raw = (out as { raw: Json }).raw;
       expect(raw['isError']).toBe(true);
-      expect(raw['structuredContent']).toEqual({
+      expect(raw['structuredContent']).toBeUndefined();
+      const content = raw['content'] as Array<{ type: string; text: string }>;
+      expect(content).toEqual([{ type: 'text', text: expect.any(String) }]);
+      expect(JSON.parse(content[0].text)).toEqual({
         error: { code: 'invalid_input', message: expect.any(String) },
       });
+    });
+
+    it('a client that has called listTools() receives tool errors as results, not exceptions', async () => {
+      // Real clients (Claude Code) list tools first; the SDK then validates
+      // any structuredContent against the outputSchema.
+      const client = await connectMcp(baseUrl, A.apiKey);
+      openClients.push(client);
+      await client.listTools();
+      const calls: Array<[string, Json, string]> = [
+        ['get_usage', { from: D0, to: D5 }, 'invalid_input'],
+        [
+          'simulate_route',
+          { model: 'gpt-4o', tenantId: B.tenantId },
+          'invalid_input',
+        ],
+        ['set_budget', { monthlyBudgetUsd: 50 }, 'forbidden'],
+      ];
+      for (const [name, args, code] of calls) {
+        const raw = (await client.callTool({ name, arguments: args })) as Json;
+        expect(raw['isError']).toBe(true);
+        expect(raw['structuredContent']).toBeUndefined();
+        const text = (raw['content'] as Array<{ text: string }>)[0].text;
+        expect(
+          (JSON.parse(text) as { error: { code: string } }).error.code,
+        ).toBe(code);
+      }
     });
 
     it('an unknown tool fails without leaking internals', async () => {
@@ -2689,32 +2788,28 @@ describe('MCP server contract (integration)', () => {
       expectToolError(step1, 'writes_disabled');
       expect(JSON.stringify(step1)).not.toMatch(TOKEN_LIKE_RE);
 
-      for (const mode of ['json-bytes', 'b64-text'] as SigMode[]) {
-        const token = signToken(
-          {
-            v: 1,
-            tenantId: B.tenantId,
-            apiKeyId: key.apiKeyId,
-            proposed: 800,
-            previous: 777,
-            nonce: randomUUID(),
-            exp: Math.floor(Date.now() / 1000) + 300,
-          },
-          TEST_MCP_CONFIRM_SECRET,
-          mode,
-        );
-        expectToolError(
-          await call(client, 'set_budget', {
-            monthlyBudgetUsd: 800,
-            confirmToken: token,
-          }),
-          'writes_disabled',
-        );
-      }
+      const token = signToken(
+        {
+          v: 1,
+          tenantId: B.tenantId,
+          apiKeyId: key.apiKeyId,
+          proposed: 800,
+          previous: 777,
+          nonce: randomUUID(),
+          exp: Math.floor(Date.now() / 1000) + 300,
+        },
+        TEST_MCP_CONFIRM_SECRET,
+      );
+      expectToolError(
+        await call(client, 'set_budget', {
+          monthlyBudgetUsd: 800,
+          confirmToken: token,
+        }),
+        'writes_disabled',
+      );
       expect(await tenantBudget(t.prisma, B.tenantId)).toBe(777);
       const rows = await auditRows(t.prisma, B.tenantId);
       expect(rows.map((r) => r.error_code)).toEqual([
-        'writes_disabled',
         'writes_disabled',
         'writes_disabled',
       ]);
