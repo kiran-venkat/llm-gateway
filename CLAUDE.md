@@ -3,7 +3,7 @@
 ## CURRENT STATE
 
 V1: COMPLETE — All phases T01–T56 done
-Tests: unit 1104 passing, 3 skipped (live API tests); integration 187 (`npm run test:int`); concurrency 45 (`npm run test:concurrency`)
+Tests: unit 1110 passing, 3 skipped (live API tests); integration 294 (`npm run test:int`, incl. the 106-test MCP contract suite); concurrency 45 (`npm run test:concurrency`)
 Branch: main
 
 ## What We Are Building
