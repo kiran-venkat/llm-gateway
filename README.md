@@ -102,10 +102,72 @@ All endpoints except `/health` require `Authorization: Bearer <gateway-key>`.
 | `GET` | `/api/v1/analytics/cost` | Cost breakdown by provider |
 | `GET` | `/api/v1/analytics/requests` | Paginated request log with filters |
 | `GET` | `/api/v1/analytics/cache` | Cache hit rate and cost savings |
+| `POST` | `/mcp` | MCP server (see [MCP server](#mcp-server)) |
 
 ### Postman
 
 Import `postman-collection.json` into Postman, then set the `api_key` collection variable to your gateway key. The `base_url` variable defaults to `http://localhost:3000`.
+
+## MCP server
+
+The gateway is also a [Model Context Protocol](https://modelcontextprotocol.io) server, so Claude Code, Claude Desktop or any MCP client can ask about **one tenant's** usage, cost, budget and routing, and (with permission) change its monthly budget. Design: [ADR-007](docs/decisions/ADR-007-mcp-server.md); contract: [docs/plans/mcp.md](docs/plans/mcp.md).
+
+- Endpoint: `POST /mcp`, stateless Streamable HTTP (JSON responses, no session). `GET`/`DELETE /mcp` return 405.
+- Auth: `Authorization: Bearer <tenant API key>` (same keys and `AuthGuard` as the proxy; 401 otherwise). The tenant comes only from the key: no tool takes a tenant id, and input schemas are strict.
+- Limit: 60 MCP requests (HTTP POSTs) a minute per API key. Over it, a `tools/call` gets a `rate_limited` tool error and anything else gets HTTP 429.
+- Every `tools/call` writes one row to the append-only `mcp_tool_calls` audit table (args redacted). If the audit insert fails, the call fails.
+
+| Tool | Kind | What it returns |
+|------|------|-----------------|
+| `get_usage` | read | Requests, input/output tokens and cost per UTC day, with totals. Optional `provider`/`model` filters. |
+| `get_cost_breakdown` | read | Cost by provider or model with each share of the total, plus all-time response-cache counters. |
+| `check_budget` | read | Monthly budget, month-to-date spend, remaining, percent used, status (`ok` / `warning` ≥80% / `exceeded` ≥100% / `no_budget`), period end. |
+| `simulate_route` | read | Which provider and model a request for `model` would go to, the deciding step and why, using the router's own decision code. Sends nothing. |
+| `list_routing_rules` | read | Tenant and global rules in evaluation order. |
+| `set_budget` | write, two-step | Dry run, then confirm (below). |
+
+Dates are `YYYY-MM-DD` UTC days, inclusive; the default range is the last 30 days and the maximum is 92. Tool errors come back as `isError: true` results whose text item is `{"error":{"code","message"}}`.
+
+**Changing the budget (`set_budget`).** The key needs the `budget:write` scope (set when the key is created: `POST /api/v1/keys` with `"scopes": ["budget:write"]`, admin only), demo tenants are always refused, and the server needs `MCP_CONFIRM_SECRET` (32+ characters; without it writes are disabled and the rest of MCP still works).
+
+1. Call `set_budget` with `monthlyBudgetUsd` (a number, or `null` to remove the budget) and no `confirmToken`. Nothing changes; you get the projected status and a `confirmToken` valid for 5 minutes.
+2. After the user agrees, call it again with the same `monthlyBudgetUsd` and that `confirmToken`. The token is HMAC-signed, bound to the key, tenant and value, and works once. If the budget changed in between, you get `budget_changed`: run the dry run again. Enforcement sees the new budget immediately.
+
+**Claude Code:**
+
+```bash
+claude mcp add --transport http llm-gateway http://localhost:3000/mcp \
+  --header "Authorization: Bearer lgk_..."
+```
+
+**Claude Desktop** (`claude_desktop_config.json`, via [`mcp-remote`](https://www.npmjs.com/package/mcp-remote)):
+
+```json
+{
+  "mcpServers": {
+    "llm-gateway": {
+      "command": "npx",
+      "args": [
+        "mcp-remote",
+        "http://localhost:3000/mcp",
+        "--header",
+        "Authorization:${GATEWAY_AUTH}"
+      ],
+      "env": { "GATEWAY_AUTH": "Bearer lgk_..." }
+    }
+  }
+}
+```
+
+**MCP Inspector (CLI):**
+
+```bash
+npx @modelcontextprotocol/inspector --cli http://localhost:3000/mcp \
+  --transport http --header "Authorization: Bearer lgk_..." --method tools/list
+npx @modelcontextprotocol/inspector --cli http://localhost:3000/mcp \
+  --transport http --header "Authorization: Bearer lgk_..." \
+  --method tools/call --tool-name check_budget
+```
 
 ## Key Design Decisions
 

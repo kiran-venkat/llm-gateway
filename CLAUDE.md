@@ -3,7 +3,7 @@
 ## CURRENT STATE
 
 V1: COMPLETE — All phases T01–T56 done
-Tests: 474 passing, 3 skipped (live API integration tests)
+Tests: unit 1104 passing, 3 skipped (live API tests); integration 187 (`npm run test:int`); concurrency 45 (`npm run test:concurrency`)
 Branch: main
 
 ## What We Are Building
@@ -18,6 +18,8 @@ NestJS + TypeScript strict, Prisma, PostgreSQL + pgvector, Redis, BullMQ
 ## Architecture (one line per layer)
 
 Request -> RequestIdMiddleware -> AuthGuard -> RateLimitGuard -> CacheInterceptor -> RouterService -> AdapterRegistry -> StreamService -> BullMQ async tail
+
+MCP: POST /mcp -> RequestIdMiddleware -> AuthGuard -> McpService (per-key limit) -> per-request McpServer + stateless StreamableHTTPServerTransport -> McpToolRunner (strict zod validation, audit row, error shape) -> analytics / budget / router services (src/modules/mcp, ADR-007)
 
 ## Key Patterns
 
@@ -730,6 +732,35 @@ integration test fails until it is). Demo caps live in Postgres
 `DemoLimitsGuard` (after AuthGuard, before RateLimitGuard) enforces the model
 allowlist and clamps max_tokens; the Gemini adapter sends max_tokens as
 `maxOutputTokens`, so the clamp bounds output as well as the reservation.
+
+### MCP server: stateless HTTP in the app; every tools/call audited fail-closed; budget writes are scope-gated and HMAC-confirmed
+
+Date: MCP server
+Reason: `POST /mcp` (src/modules/mcp, ADR-007, contract docs/plans/mcp.md)
+exposes six tools to MCP clients for the tenant of the API key that
+authenticated (AuthGuard first; no tool takes an identity argument; input
+schemas are strict). Each request builds a fresh `McpServer` + stateless
+`StreamableHTTPServerTransport`. `tools/call` goes through our own
+`CallToolRequestSchema` handler so `McpToolRunner` validates input itself
+(bad input and unknown tools are audited `invalid_input`) and writes exactly
+one `mcp_tool_calls` row per call; if that insert fails the call fails
+(`internal_error`). Tool errors are `isError: true` with ONLY a JSON text item
+`{"error":{code,message}}`, never `structuredContent` (the SDK client
+validates it against outputSchema and throws). `mcp_tool_calls` is
+append-only; DELETE only via `demo_purge_tenant()` (no cascade exception, so
+deleting a real tenant with audit rows fails, like usage_events). The limit
+is 60 POSTs a minute per key (`tenant:{id}:mcp:rl:{apiKeyId}`); over it a
+tools/call gets an audited `rate_limited` result, anything else HTTP 429.
+`set_budget` is two-step: the dry run returns an HMAC token over the
+base64url payload `{v, tenantId, apiKeyId, proposed, previous, nonce, exp}`;
+apply checks signature → exp → binding → nonce `SET NX EX 600` → CAS
+`IS NOT DISTINCT FROM previous` in one transaction with the audit row, then
+recomputes the budget-exceeded flag (SET or DEL). It needs the `budget:write`
+key scope, read from the DB at call time (not the auth cache), a non-demo
+tenant and `MCP_CONFIRM_SECRET`. `simulate_route` and the proxy share the
+pure `decideRoute()` (router/route-decision.ts). Do not use McpServer's
+built-in tools/call handler, do not put structuredContent on errors, do not
+read scopes from AuthContext, and do not let the audit insert fail open.
 
 ## Current Phase
 
