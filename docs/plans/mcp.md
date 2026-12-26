@@ -1,6 +1,6 @@
 # MCP server: contract
 
-Status: contract frozen 2026-12-26. Implementation on `feat/mcp-server`; black-box contract tests on `feat/mcp-contract-tests`.
+Status: contract frozen 2026-12-26, amended the same day (error shape, audit delete, rate limit, budget flag, scopes, token, date range). Implementation on `feat/mcp-server`; black-box contract tests on `feat/mcp-contract-tests`.
 
 ## Goal
 
@@ -18,7 +18,9 @@ Expose the gateway as a Model Context Protocol server, so that Claude Code, Clau
 - Run in **stateless mode**: no session id, a fresh server and transport per request (see the SDK's stateless example). JSON responses are fine. This keeps horizontal scaling free.
 - Endpoint: `POST /mcp`, mounted in the Nest app. `GET /mcp` and `DELETE /mcp` return 405, with a JSON-RPC error body.
 - Auth: `Authorization: Bearer <tenant API key>`, enforced by the existing `AuthGuard` before any MCP handling. A missing, invalid, expired or inactive key returns HTTP 401. The tenant and API key come **only** from the `AuthContext`.
-- Rate limit: 60 MCP requests a minute per API key, in a Redis sliding window under `tenant:{id}:mcp:rl:{apiKeyId}`. Reuse the existing Lua limiter where it fits. A call over the limit returns HTTP 429 or a tool error with code `rate_limited`. Either way it is audited if the request authenticated.
+- Rate limit: 60 MCP requests a minute per API key, in a Redis sliding window under `tenant:{id}:mcp:rl:{apiKeyId}`. Reuse the existing Lua limiter where it fits. The limiter counts **every authenticated `POST /mcp`** (initialize, tools/list, tools/call, ping, notifications), per key. Over the limit:
+  - a `tools/call` request gets a `rate_limited` tool error (the error shape below), audited with `tool` = `params.name` truncated to 64 characters, or `'unknown'` if it is missing;
+  - any other JSON-RPC method gets HTTP 429 with a JSON-RPC error body, and is not audited.
 - Server info: name `llm-gateway`, version from package.json. The `instructions` text explains the tools and the two-step budget flow.
 
 ## Tenant isolation (hard rule)
@@ -28,7 +30,9 @@ Expose the gateway as a Model Context Protocol server, so that Claude Code, Clau
 
 ## Tools
 
-Dates are `YYYY-MM-DD`, read as UTC days, with `from` and `to` inclusive. The default range is the last 30 days ending today, and the maximum is 92 days. A range with `from > to` or longer than 92 days returns `invalid_input`. Money amounts are JSON numbers in USD.
+Dates are `YYYY-MM-DD`, read as UTC days, with `from` and `to` inclusive. The default range is `from` = today − 29 and `to` = today, as UTC dates (30 days). A range of 92 inclusive days is allowed; 93 is rejected. A range with `from > to` or longer than 92 days returns `invalid_input`, and so do impossible dates (`2026-02-30`), unpadded dates (`2026-1-5`) and datetimes. Money amounts are JSON numbers in USD.
+
+Every tool returns `structuredContent` only on success (see Errors).
 
 Every tool returns `structuredContent` that matches its declared `outputSchema`, plus a short human-readable `text` content item. Read tools carry the annotations `readOnlyHint: true, openWorldHint: false`. `set_budget` carries `readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false`.
 
@@ -40,7 +44,7 @@ Output:
   totals: { requests, inputTokens, outputTokens, costUsd },
   series: [ { date, requests, inputTokens, outputTokens, costUsd } ] }  // one entry per day with data, ascending
 ```
-Source: the same data the `/api/v1/analytics/usage` endpoint uses. Reuse that service; don't duplicate the queries.
+Source: the same data the `/api/v1/analytics/usage` endpoint uses. Reuse that service; don't duplicate the queries. `inputTokens` / `outputTokens` map to `usage_daily.promptTokens` / `completionTokens`.
 
 ### 2. `get_cost_breakdown`
 Input: `{ from?: date, to?: date, groupBy?: 'provider' | 'model' }` (default `provider`)
@@ -50,7 +54,7 @@ Output:
   groups: [ { key, requests, costUsd, sharePct } ],   // costUsd desc
   cache:  { hits, misses, hitRatePct, savedUsd } }
 ```
-Source: reuse the analytics cost and cache services. `sharePct` and `hitRatePct` are 0–100 with 2 decimals, and 0 when there is nothing to divide.
+Source: reuse the analytics cost and cache services. `sharePct` and `hitRatePct` are 0–100 with 2 decimals, and 0 when there is nothing to divide. The `cache` stats are **all-time** (the CacheService Redis counters have no date dimension), not limited to the range; the tool description says so.
 
 ### 3. `check_budget`
 Input: `{}`
@@ -82,7 +86,7 @@ Output: `{ rules: [ { id, name, priority, conditions, targetProvider, targetMode
 Input: `{ monthlyBudgetUsd: number | null, confirmToken?: string(<=2048) }`
 - `monthlyBudgetUsd`: `null` clears the budget. Otherwise it must satisfy `0 < x <= 999999.9999` with at most 4 decimals, matching the DB's `Decimal(10,4)`.
 
-**Permission.** The caller's API key must hold the scope `budget:write`. Add `ApiKey.scopes text[] NOT NULL DEFAULT '{}'` (an additive migration). The admin create-key endpoint accepts optional `scopes`, from the allowlist `['budget:write']`. Demo tenants (`isDemo`) are always denied. When the key lacks the scope, both steps fail with `forbidden`, so a model never even receives a token. When `MCP_CONFIRM_SECRET` is unset, writes are disabled and both steps fail with `writes_disabled`. The app must still boot without it.
+**Permission.** The caller's API key must hold the scope `budget:write`. The scope check reads the key's scopes **from the DB at call time** (tenant-scoped), not from the 300 s cached `AuthContext`, so revoking the scope takes effect immediately. Add `ApiKey.scopes text[] NOT NULL DEFAULT '{}'` (an additive migration). The admin create-key endpoint accepts optional `scopes`, from the allowlist `['budget:write']`. Demo tenants (`isDemo`) are always denied. When the key lacks the scope, both steps fail with `forbidden`, so a model never even receives a token. When `MCP_CONFIRM_SECRET` is unset, writes are disabled and both steps fail with `writes_disabled`. The app must still boot without it.
 
 **Step 1: dry run** (no `confirmToken`). Writes nothing except the audit row. Output:
 ```
@@ -96,18 +100,18 @@ Input: `{ monthlyBudgetUsd: number | null, confirmToken?: string(<=2048) }`
 { applied: true, previousMonthlyBudgetUsd: number|null, currentMonthlyBudgetUsd: number|null, auditId: uuid }
 ```
 
-**Confirm token.** The format is `base64url(payload).base64url(HMAC-SHA256(payload, MCP_CONFIRM_SECRET))`. The payload is `{ v:1, tenantId, apiKeyId, proposed, previous, nonce: uuid, exp: unix seconds (now+300) }`. Verification happens in this order:
-1. Signature, compared timing-safe. Malformed, tampered, or signed with a different secret gives `confirm_invalid`.
+**Confirm token.** JWT-style: `payloadB64 = base64url(JSON(payload))`, `sig = base64url(HMAC-SHA256(key = MCP_CONFIRM_SECRET as UTF-8, message = the payloadB64 string))`, token = `payloadB64 + '.' + sig`. The payload is `{ v:1, tenantId, apiKeyId, proposed, previous, nonce: uuid, exp: unix seconds (now+300) }`. Verification happens in this order:
+1. Signature, compared timing-safe. Malformed, tampered, bad base64, a signature of the wrong length, or signed with a different secret gives `confirm_invalid` (never `internal_error`).
 2. `exp` gives `confirm_expired`.
 3. `tenantId` and `apiKeyId` must match the caller, and `proposed` must equal the request's `monthlyBudgetUsd`. Any mismatch gives `confirm_invalid`.
 4. Single use: `SET tenant:{id}:mcp:confirm:{nonce} 1 NX EX 600`. If the key already exists, that gives `confirm_replayed`.
 5. Compare-and-set inside one DB transaction with the audit insert: `UPDATE tenants SET monthly_budget_usd = proposed WHERE id = tenantId AND monthly_budget_usd IS NOT DISTINCT FROM previous`. If 0 rows change, that gives `budget_changed`, and the client must run the dry run again.
 
-After a successful apply, invalidate every cache that holds budget state, so that enforcement sees the new budget straight away. That includes the `budget:exceeded` Redis key and any tenant or auth cache that carries `monthlyBudgetUsd`. Find them all: see `rate-limit.guard.ts`, `usage.job.ts`, `tenants.service.ts` and `budget-checker.service.ts`.
+After a successful apply, enforcement must see the new budget straight away, in both directions: recompute the status with `BudgetCheckerService` and immediately `SET tenant:{id}:budget:exceeded` (TTL `secondsUntilEndOfMonth()`) if it is now exceeded, or `DEL` it if not. Also invalidate any tenant or auth cache that carries `monthlyBudgetUsd` (see `rate-limit.guard.ts`, `usage.job.ts`, `tenants.service.ts` and `budget-checker.service.ts`).
 
 ## Errors
 
-Tool-level failures are returned as a tool result with `isError: true`, `structuredContent: { error: { code, message } }` and a text item. Codes:
+Tool-level failures are returned as a tool result with `isError: true` and **no `structuredContent`**: `{ isError: true, content: [{ type: 'text', text: JSON.stringify({ error: { code, message } }) }] }`. (The SDK `Client` validates any `structuredContent` against the tool's `outputSchema` once it has called `tools/list`, so an error object there would make clients throw instead of returning the error.) Success results keep `structuredContent` matching `outputSchema`. Codes:
 `invalid_input`, `forbidden`, `writes_disabled`, `confirm_invalid`, `confirm_expired`, `confirm_replayed`, `budget_changed`, `no_route`, `rate_limited`, `internal_error`.
 - Input validation runs **inside our tool wrapper**, so invalid input is audited and returned as `invalid_input` rather than as a bare protocol error. `tools/list` must still publish accurate JSON input schemas.
 - `internal_error` never leaks stack traces, SQL or internal details.
@@ -117,7 +121,7 @@ Tool-level failures are returned as a tool result with `isError: true`, `structu
 Add a new table `mcp_tool_calls` with these columns: `id uuid pk`, `tenant_id uuid` (FK to tenants with cascade), `api_key_id uuid null`, `request_id varchar null`, `tool varchar(64)`, `args jsonb`, `outcome varchar(8)` (`'ok'` | `'error'`), `error_code varchar(32) null`, `duration_ms int`, `created_at timestamptz default now()`, plus an index on `(tenant_id, created_at desc)`.
 - **Exactly one row per authenticated `tools/call`**, including invalid input, forbidden, rate-limited and errored calls.
 - Args are redacted: `confirmToken` is replaced with `"[redacted]"`, and strings are truncated to 256 characters.
-- Append-only: a DB trigger rejects UPDATE, and rejects DELETE except through the tenant cascade or demo purge path. Follow the pattern the existing append-only tables use alongside `demo_purge_tenant()`.
+- Append-only: a DB trigger rejects UPDATE, and rejects DELETE except through the demo purge path (the existing `llmgw.demo_purge_tenant` setting + `isDemo` check, as `demo_purge_tenant()` uses). There is no cascade exception, so deleting a real tenant that has audit rows is rejected (the same stance as `usage_events`).
 - Fail closed: if the audit insert fails, the call fails with `internal_error`. For `set_budget`, the audit row and the budget update share one transaction.
 
 ## Docs
@@ -142,6 +146,7 @@ Add a new table `mcp_tool_calls` with these columns: `id uuid pk`, `tenant_id uu
   - `writes_disabled` when the secret is unset;
   - exactly one audit row per call, with the token redacted;
   - UPDATE on `mcp_tool_calls` is rejected;
-  - the rate limit.
+  - the rate limit;
+  - a `Client` that has called `listTools()` calling a tool that errors gets back an `isError` result, not a thrown exception.
 - All green: `npm run lint:ci`, `npx tsc --noEmit`, `npm test`, `npm run test:int`, `npm run build`. Run `npm run test:concurrency` too; it must stay green.
 - Smoke test against a locally running server with the MCP Inspector CLI (`npx @modelcontextprotocol/inspector --cli <url>/mcp --transport http --header "Authorization: Bearer ..." --method tools/list`, then a `tools/call`).
