@@ -3,7 +3,7 @@
 ## CURRENT STATE
 
 V1: COMPLETE — All phases T01–T56 done
-Tests: unit 1110 passing, 3 skipped (live API tests); integration 294 (`npm run test:int`, incl. the 106-test MCP contract suite); concurrency 45 (`npm run test:concurrency`)
+Tests: unit 1119 passing, 3 skipped (live API tests); integration 296 (`npm run test:int`, incl. the 108-test MCP contract suite); concurrency 45 (`npm run test:concurrency`)
 Branch: main
 
 ## What We Are Building
@@ -749,8 +749,13 @@ one `mcp_tool_calls` row per call; if that insert fails the call fails
 validates it against outputSchema and throws). `mcp_tool_calls` is
 append-only; DELETE only via `demo_purge_tenant()` (no cascade exception, so
 deleting a real tenant with audit rows fails, like usage_events). The limit
-is 60 POSTs a minute per key (`tenant:{id}:mcp:rl:{apiKeyId}`); over it a
-tools/call gets an audited `rate_limited` result, anything else HTTP 429.
+is 60 JSON-RPC messages a minute per key (`tenant:{id}:mcp:rl:{apiKeyId}`; a
+batch of n costs n via the Lua script's optional cost argument), and a batch
+over 10 messages is HTTP 400 (unaudited, costs 1). Over the limit a tools/call
+gets an audited `rate_limited` result only up to 2× the limit
+(`...:mcp:rlover:...`); beyond that the POST is HTTP 429 with no audit row and
+one deduplicated warning per window (`...:mcp:rlwarn:...`). Anything else over
+the limit is HTTP 429.
 `set_budget` is two-step: the dry run returns an HMAC token over the
 base64url payload `{v, tenantId, apiKeyId, proposed, previous, nonce, exp}`;
 apply checks signature → exp → binding → nonce `SET NX EX 600` → CAS
@@ -760,7 +765,9 @@ key scope, read from the DB at call time (not the auth cache), a non-demo
 tenant and `MCP_CONFIRM_SECRET`. `simulate_route` and the proxy share the
 pure `decideRoute()` (router/route-decision.ts). Do not use McpServer's
 built-in tools/call handler, do not put structuredContent on errors, do not
-read scopes from AuthContext, and do not let the audit insert fail open.
+read scopes from AuthContext, do not let the audit insert fail open, and do
+not count POSTs instead of messages or drop the audit ceiling (both bound
+audit writes on a public deployment).
 
 ## Current Phase
 
