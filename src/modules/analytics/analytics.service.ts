@@ -1,5 +1,9 @@
 import { HttpException, HttpStatus, Injectable } from '@nestjs/common';
-import { CacheService, CacheStats } from '../cache/cache.service';
+import {
+  CacheCounters,
+  CacheService,
+  CacheStats,
+} from '../cache/cache.service';
 import {
   AnalyticsRepository,
   CostByModelRow,
@@ -18,6 +22,8 @@ import { UsageQueryDto } from './dto/usage-query.dto';
 export interface UsageTotals {
   requests: number;
   tokens: number;
+  input_tokens: number;
+  output_tokens: number;
   cost_usd: number;
   cache_hits: number;
   cache_hit_rate: number;
@@ -80,6 +86,11 @@ export class AnalyticsService {
     return this.cacheService.getStats(tenantId);
   }
 
+  /** Raw cache hit/miss/saved counters (MCP get_cost_breakdown). Throws on Redis errors. */
+  async getCacheCounters(tenantId: string): Promise<CacheCounters> {
+    return this.cacheService.getCounters(tenantId);
+  }
+
   // -------------------------------------------------------------------------
   // T39
   // -------------------------------------------------------------------------
@@ -115,6 +126,8 @@ export class AnalyticsService {
       (acc, row) => ({
         requests: acc.requests + row.requests,
         tokens: acc.tokens + row.tokens,
+        input_tokens: acc.input_tokens + (row.input_tokens ?? 0),
+        output_tokens: acc.output_tokens + (row.output_tokens ?? 0),
         cost_usd: acc.cost_usd + row.cost_usd,
         cache_hits: acc.cache_hits + row.cache_hits,
         errors: acc.errors + row.errors,
@@ -124,6 +137,8 @@ export class AnalyticsService {
       {
         requests: 0,
         tokens: 0,
+        input_tokens: 0,
+        output_tokens: 0,
         cost_usd: 0,
         cache_hits: 0,
         errors: 0,
@@ -140,6 +155,8 @@ export class AnalyticsService {
     return {
       requests: base.requests,
       tokens: base.tokens,
+      input_tokens: base.input_tokens,
+      output_tokens: base.output_tokens,
       cost_usd: base.cost_usd,
       cache_hits: base.cache_hits,
       cache_hit_rate,

@@ -30,6 +30,11 @@ See [ADR-003](../../../docs/decisions/ADR-003-redis-sliding-window-rate-limit.md
 
 Everything happens atomically in one Redis eval — no TOCTOU race between check and increment.
 
+Optional `ARGV[5]` = cost (integer >= 1, default 1): the request takes `cost` slots, all or
+nothing (`count + cost <= limit`). RPM/TPM pass no cost, so their behaviour is unchanged; the
+MCP limiter (`hitSlidingWindow(key, windowMs, limit, cost)`) passes one slot per JSON-RPC
+message.
+
 Key format: `ratelimit:{tenantId}:{provider}:rpm` and `ratelimit:{tenantId}:{provider}:tpm`
 
 **Build note:** `nest-cli.json` asset copy is unreliable for `.lua` files. The build script

@@ -76,6 +76,41 @@ export class RateLimitService implements OnModuleInit {
   // Private helpers
   // ---------------------------------------------------------------------------
 
+  /**
+   * Atomic sliding-window check + increment on an arbitrary key (the same
+   * Lua script as RPM/TPM). Used by the MCP per-key limit
+   * (`tenant:{id}:mcp:rl:{apiKeyId}`) and its audit band
+   * (`tenant:{id}:mcp:rlover:{apiKeyId}`).
+   *
+   * `cost` is how many slots this hit takes (a JSON-RPC batch of n costs n),
+   * all or nothing: allowed only if `cost` slots are free, then all are taken.
+   */
+  async hitSlidingWindow(
+    key: string,
+    windowMs: number,
+    limit: number,
+    cost = 1,
+  ): Promise<{ allowed: boolean; remaining: number }> {
+    if (!Number.isInteger(cost) || cost < 1) {
+      throw new RangeError(`hitSlidingWindow: cost must be an integer >= 1`);
+    }
+    const now = Date.now();
+    const member = `${now}-${Math.random()}`;
+
+    const result = (await this.redis.eval(
+      this.luaScript,
+      1, // numkeys
+      key, // KEYS[1]
+      String(now), // ARGV[1]
+      String(windowMs), // ARGV[2]
+      String(limit), // ARGV[3]
+      member, // ARGV[4]
+      String(cost), // ARGV[5]
+    )) as [number, number];
+
+    return { allowed: result[0] === 1, remaining: result[1] };
+  }
+
   private async runScript(
     tenantId: string,
     provider: string,

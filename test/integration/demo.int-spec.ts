@@ -65,6 +65,7 @@ const PURGED_TENANT_TABLES = [
   'cache_entries',
   'journal_entries',
   'ledger_accounts',
+  'mcp_tool_calls',
   'provider_configs',
   'requests',
   'reservations',

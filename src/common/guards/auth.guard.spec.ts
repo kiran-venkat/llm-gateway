@@ -27,6 +27,7 @@ function makeApiKey(overrides: Partial<ApiKey> = {}): ApiKey {
     lastUsedAt: null,
     expiresAt: null,
     createdAt: new Date(),
+    scopes: [],
     ...overrides,
   };
 }

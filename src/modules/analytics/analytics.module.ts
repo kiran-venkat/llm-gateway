@@ -10,5 +10,6 @@ import { AnalyticsController } from './analytics.controller';
   imports: [ApiKeysModule, TenantsModule, CacheModule],
   providers: [AnalyticsRepository, AnalyticsService],
   controllers: [AnalyticsController],
+  exports: [AnalyticsService],
 })
 export class AnalyticsModule {}

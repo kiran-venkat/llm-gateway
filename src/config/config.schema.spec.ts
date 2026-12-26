@@ -354,4 +354,27 @@ describe('configValidationSchema', () => {
       },
     );
   });
+  describe('MCP_CONFIRM_SECRET', () => {
+    it('is optional (writes disabled when absent)', () => {
+      expect(validate().error).toBeUndefined();
+      expect(validate().value['MCP_CONFIRM_SECRET']).toBeUndefined();
+    });
+
+    it('treats an empty string as unset', () => {
+      const { error, value } = validate({ MCP_CONFIRM_SECRET: '' });
+      expect(error).toBeUndefined();
+      expect(value['MCP_CONFIRM_SECRET']).toBeUndefined();
+    });
+
+    it('accepts 32+ characters', () => {
+      expect(
+        validate({ MCP_CONFIRM_SECRET: 'x'.repeat(32) }).error,
+      ).toBeUndefined();
+    });
+
+    it('rejects a short secret', () => {
+      const { error } = validate({ MCP_CONFIRM_SECRET: 'x'.repeat(31) });
+      expect(error?.message).toMatch(/MCP_CONFIRM_SECRET/);
+    });
+  });
 });

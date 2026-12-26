@@ -20,6 +20,8 @@ function makeRow(
     date: '2024-01-15',
     requests: 100,
     tokens: 50000,
+    input_tokens: 30000,
+    output_tokens: 20000,
     cost_usd: 0.1,
     cache_hits: 20,
     errors: 5,
@@ -106,6 +108,9 @@ describe('AnalyticsService.getUsageTimeSeries', () => {
     expect(result.totals.cost_usd).toBeCloseTo(0.3);
     expect(result.totals.cache_hits).toBe(60);
     expect(result.totals.errors).toBe(15);
+    // makeRow defaults: 30000 input / 20000 output tokens per row
+    expect(result.totals.input_tokens).toBe(60000);
+    expect(result.totals.output_tokens).toBe(40000);
     // repo called exactly once — no second DB query for totals
     expect(repo.getUsageTimeSeries).toHaveBeenCalledTimes(1);
   });

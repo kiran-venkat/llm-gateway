@@ -1,6 +1,8 @@
 import {
   BudgetCheckerService,
   BudgetStatus,
+  classifyBudget,
+  startOfNextMonthUtc,
   secondsUntilEndOfMonth,
 } from './budget-checker.service';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -137,6 +139,63 @@ describe('BudgetCheckerService', () => {
       const [, ...values] = (prisma.$queryRaw as jest.Mock).mock
         .calls[0] as unknown[];
       expect(values).toContain(TENANT_ID);
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// classifyBudget / startOfNextMonthUtc / getBudgetSnapshot (MCP)
+// ---------------------------------------------------------------------------
+
+describe('classifyBudget', () => {
+  it.each([
+    [0, 100, 'ok'],
+    [79.99, 100, 'ok'],
+    [80, 100, 'warning'],
+    [99.99, 100, 'warning'],
+    [100, 100, 'exceeded'],
+    [250, 100, 'exceeded'],
+  ])('spend %p of %p → %s', (spend, budget, status) => {
+    expect(classifyBudget(spend, budget)).toEqual({
+      status,
+      pct: (spend / budget) * 100,
+    });
+  });
+});
+
+describe('startOfNextMonthUtc', () => {
+  it('rolls over months and years in UTC', () => {
+    expect(
+      startOfNextMonthUtc(new Date('2026-12-31T23:59:59Z')).toISOString(),
+    ).toBe('2027-01-01T00:00:00.000Z');
+    expect(
+      startOfNextMonthUtc(new Date('2026-02-01T00:00:00Z')).toISOString(),
+    ).toBe('2026-03-01T00:00:00.000Z');
+  });
+});
+
+describe('BudgetCheckerService.getBudgetSnapshot', () => {
+  it('no budget → no_budget with spend still reported', async () => {
+    const svc = new BudgetCheckerService(
+      makePrisma({ monthlyBudgetUsd: null, monthlySpend: 12.5 }),
+    );
+    await expect(svc.getBudgetSnapshot(TENANT_ID)).resolves.toEqual({
+      monthlyBudgetUsd: null,
+      monthToDateSpendUsd: 12.5,
+      pct: null,
+      status: 'no_budget',
+    });
+  });
+
+  it('with a budget → same thresholds as checkBudget', async () => {
+    const svc = new BudgetCheckerService(
+      makePrisma({ monthlyBudgetUsd: 50, monthlySpend: 45 }),
+    );
+    await expect(svc.getBudgetSnapshot(TENANT_ID)).resolves.toEqual({
+      monthlyBudgetUsd: 50,
+      monthToDateSpendUsd: 45,
+      pct: 90,
+      status: 'warning',
     });
   });
 });

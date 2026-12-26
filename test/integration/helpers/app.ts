@@ -46,6 +46,11 @@ export interface BootOptions {
    * may mutate this object between requests.
    */
   demo?: Partial<DemoConfig>;
+  /**
+   * Override MCP_CONFIRM_SECRET for this app only: null = unset (MCP
+   * set_budget disabled), a string = that secret. Omit to use .env.test.
+   */
+  mcpConfirmSecret?: string | null;
   /** Extra provider overrides (e.g. a fake TurnstileClient). */
   configure?: (builder: TestingModuleBuilder) => TestingModuleBuilder;
 }
@@ -61,11 +66,13 @@ export async function bootApp(options: BootOptions = {}): Promise<TestApp> {
   if (
     options.mockEnabled !== undefined ||
     options.reservationTtlSeconds !== undefined ||
-    options.demo !== undefined
+    options.demo !== undefined ||
+    options.mcpConfirmSecret !== undefined
   ) {
     const mockEnabled = options.mockEnabled;
     const ttl = options.reservationTtlSeconds;
     const demo = options.demo;
+    const mcpSecret = options.mcpConfirmSecret;
     class OverriddenConfig extends AppConfigService {
       getDemoConfig(): DemoConfig {
         return { ...super.getDemoConfig(), ...demo };
@@ -75,6 +82,10 @@ export async function bootApp(options: BootOptions = {}): Promise<TestApp> {
       }
       getReservationTtlSeconds(): number {
         return ttl ?? super.getReservationTtlSeconds();
+      }
+      getMcpConfirmSecret(): string | undefined {
+        if (mcpSecret === undefined) return super.getMcpConfirmSecret();
+        return mcpSecret ?? undefined;
       }
     }
     builder = builder.overrideProvider(AppConfigService).useFactory({

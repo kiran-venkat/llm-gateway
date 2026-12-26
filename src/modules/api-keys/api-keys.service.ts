@@ -27,7 +27,7 @@ export class ApiKeysService {
    */
   async generate(
     tenantId: string,
-    dto: CreateApiKeyDto,
+    dto: CreateApiKeyDto & { scopes?: string[] },
   ): Promise<ApiKeyResponseDto> {
     const rawKey = 'lgk_' + randomBytes(32).toString('hex');
     const keyHash = hashApiKey(rawKey);
@@ -38,6 +38,7 @@ export class ApiKeysService {
       keyPrefix,
       name: dto.name ?? null,
       isActive: true,
+      ...(dto.scopes !== undefined && { scopes: dto.scopes }),
       ...(dto.expires_at !== undefined && {
         expiresAt: new Date(dto.expires_at),
       }),
@@ -48,6 +49,7 @@ export class ApiKeysService {
       key: rawKey,
       key_prefix: record.keyPrefix,
       name: record.name ?? null,
+      scopes: record.scopes ?? [],
       created_at: record.createdAt,
     };
   }
@@ -86,6 +88,7 @@ export class ApiKeysService {
       key_prefix: k.keyPrefix,
       name: k.name ?? null,
       is_active: k.isActive,
+      scopes: k.scopes ?? [],
       last_used_at: k.lastUsedAt,
       expires_at: k.expiresAt,
       created_at: k.createdAt,
