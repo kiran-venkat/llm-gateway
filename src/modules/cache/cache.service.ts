@@ -25,6 +25,14 @@ export interface CacheStats {
   top_entries: CacheTopEntry[];
 }
 
+/** Lifetime response-cache counters for a tenant (Redis). */
+export interface CacheCounters {
+  hits: number;
+  misses: number;
+  /** Estimated USD saved (tokens saved × COST_PER_1K_TOKENS). */
+  savedUsd: number;
+}
+
 // Conservative average across providers: $0.002 per 1K tokens
 const COST_PER_1K_TOKENS = 0.002;
 
@@ -145,20 +153,31 @@ export class CacheService {
     }
   }
 
-  async getStats(tenantId: string): Promise<CacheStats> {
+  /**
+   * Hit, miss and saved counters. Unlike getStats() it does not swallow
+   * Redis errors (callers that must not show made-up zeros see the failure).
+   */
+  async getCounters(tenantId: string): Promise<CacheCounters> {
     const base = `tenant:${tenantId}:cache:stats`;
+    const [hitsRaw, missesRaw, savedRaw] = await Promise.all([
+      this.redis.get(`${base}:hits`),
+      this.redis.get(`${base}:misses`),
+      this.redis.get(`${base}:tokens_saved`),
+    ]);
+    const tokensSaved = parseInt(savedRaw ?? '0', 10);
+    return {
+      hits: parseInt(hitsRaw ?? '0', 10),
+      misses: parseInt(missesRaw ?? '0', 10),
+      savedUsd: (tokensSaved / 1000) * COST_PER_1K_TOKENS,
+    };
+  }
+
+  async getStats(tenantId: string): Promise<CacheStats> {
     try {
-      const [hitsRaw, missesRaw, savedRaw] = await Promise.all([
-        this.redis.get(`${base}:hits`),
-        this.redis.get(`${base}:misses`),
-        this.redis.get(`${base}:tokens_saved`),
-      ]);
-      const hits = parseInt(hitsRaw ?? '0', 10);
-      const misses = parseInt(missesRaw ?? '0', 10);
-      const tokensSaved = parseInt(savedRaw ?? '0', 10);
+      const { hits, misses, savedUsd } = await this.getCounters(tenantId);
       const total = hits + misses;
       const hit_rate = total > 0 ? hits / total : 0;
-      const cost_saved_usd = (tokensSaved / 1000) * COST_PER_1K_TOKENS;
+      const cost_saved_usd = savedUsd;
 
       const entries = await this.prisma.cacheEntry.findMany({
         where: { tenantId },

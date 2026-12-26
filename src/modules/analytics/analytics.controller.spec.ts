@@ -34,6 +34,8 @@ const USAGE_RESPONSE: UsageTimeSeriesResponse = {
   totals: {
     requests: 300,
     tokens: 13000,
+    input_tokens: 8000,
+    output_tokens: 5000,
     cost_usd: 0.3,
     cache_hits: 60,
     cache_hit_rate: 0.2,

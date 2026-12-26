@@ -19,6 +19,10 @@ export interface UsageTimeSeriesRow {
   date: string; // YYYY-MM-DD string after conversion
   requests: number;
   tokens: number;
+  /** SUM(promptTokens) */
+  input_tokens: number;
+  /** SUM(completionTokens) */
+  output_tokens: number;
   cost_usd: number;
   cache_hits: number;
   errors: number;
@@ -30,6 +34,8 @@ interface RawUsageRow {
   date: unknown;
   requests: unknown;
   tokens: unknown;
+  input_tokens: unknown;
+  output_tokens: unknown;
   cost_usd: unknown;
   cache_hits: unknown;
   errors: unknown;
@@ -114,6 +120,8 @@ export class AnalyticsRepository {
         date::text                            AS date,
         SUM("totalRequests")::int             AS requests,
         SUM("totalTokens")::bigint            AS tokens,
+        SUM("promptTokens")::bigint           AS input_tokens,
+        SUM("completionTokens")::bigint       AS output_tokens,
         SUM("totalCostUsd")                   AS cost_usd,
         SUM("cachedRequests")::int            AS cache_hits,
         SUM("errorRequests")::int             AS errors,
@@ -135,6 +143,8 @@ export class AnalyticsRepository {
       date: String(r.date),
       requests: Number(r.requests),
       tokens: Number(r.tokens),
+      input_tokens: Number(r.input_tokens),
+      output_tokens: Number(r.output_tokens),
       cost_usd: Number(r.cost_usd),
       cache_hits: Number(r.cache_hits),
       errors: Number(r.errors),

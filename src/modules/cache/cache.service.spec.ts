@@ -223,6 +223,36 @@ describe('CacheService — getStats', () => {
   });
 });
 
+describe('CacheService — getCounters', () => {
+  it('reads the three all-time counters for the tenant', async () => {
+    const redis = makeRedis();
+    redis._store.set(`${BASE}:hits`, '4');
+    redis._store.set(`${BASE}:misses`, '6');
+    redis._store.set(`${BASE}:tokens_saved`, '1000');
+    const svc = new CacheService(redis as never, makePrisma() as never);
+    const c = await svc.getCounters(TENANT);
+    expect(c.hits).toBe(4);
+    expect(c.misses).toBe(6);
+    expect(c.savedUsd).toBeCloseTo(0.002, 8);
+  });
+
+  it('zeros when nothing recorded', async () => {
+    const svc = new CacheService(makeRedis() as never, makePrisma() as never);
+    await expect(svc.getCounters(TENANT)).resolves.toEqual({
+      hits: 0,
+      misses: 0,
+      savedUsd: 0,
+    });
+  });
+
+  it('throws on Redis errors (callers decide how to degrade)', async () => {
+    const redis = makeRedis();
+    redis.get.mockRejectedValue(new Error('redis unavailable'));
+    const svc = new CacheService(redis as never, makePrisma() as never);
+    await expect(svc.getCounters(TENANT)).rejects.toThrow('redis unavailable');
+  });
+});
+
 // ---------------------------------------------------------------------------
 // upsertEntry
 // ---------------------------------------------------------------------------
