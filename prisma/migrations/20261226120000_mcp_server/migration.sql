@@ -1,3 +1,15 @@
+-- Fail fast instead of queueing behind a long transaction: statements below
+-- need brief locks on live tables (api_keys for the new column, tenants for
+-- the FK). Waiting for one would also queue every application query on that
+-- table behind this migration. If a lock is not granted within 5 s the
+-- script fails as a whole (Prisma sends it as one implicit transaction, so
+-- nothing is left half-applied; verified locally), start-prod.sh exits and
+-- the host keeps the previous version running. To retry:
+--   prisma migrate resolve --rolled-back 20261226120000_mcp_server
+-- then deploy again. Reset at the end so the setting does not leak into
+-- later migrations on the same connection.
+SET lock_timeout = '5s';
+
 -- MCP server (docs/plans/mcp.md, ADR-007).
 --
 -- 1. api_keys.scopes: extra permissions per key. The only scope today is
@@ -110,3 +122,5 @@ BEGIN
   RETURN true;
 END;
 $$;
+
+RESET lock_timeout;
